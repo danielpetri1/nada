@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="docs/assets/nada-header.svg" alt="Nada. Your sovereign relay for post-quantum connectivity." width="360" height="240">
+  <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
 Nada is a MASQUE relay you can run yourself. It tunnels TCP and UDP over HTTP/3.
