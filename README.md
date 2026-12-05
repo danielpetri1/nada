@@ -1,8 +1,8 @@
 <h1 align="center">
-  <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
+  <img src="docs/assets/nada-header.svg" alt="Nada. Your sovereign relay for post-quantum connectivity." width="360" height="240">
 </h1>
 
-Nada is a MASQUE network relay that tunnels TCP and UDP over HTTP/3.
+Nada is a MASQUE relay you can run yourself. It tunnels TCP and UDP over HTTP/3.
 
 ## Technology stack
 
@@ -91,9 +91,12 @@ both incoming formats regardless of their outgoing mode.
 Reliability covers the client–relay segment. CONNECT always carries
 HTTP/3 DATA frames reliably and is therefore not affected by `--reliable`.
 
-### Encryption
+### Post-Quantum Safe Encryption
 
-`TLS_CURVES_LIST` is configurable in `env.sh`.
+Nada requires `X25519MLKEM768` by default for TLS 1.3 key agreement between the client and relay.
+This hybrid group combines X25519 with post-quantum [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+
+Set `TLS_CURVES_LIST` in `env.sh` to override allowed groups.
 
 ### Tunnel prioritization
 

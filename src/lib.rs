@@ -21,8 +21,8 @@ use tokio_quiche::QuicConnection;
 pub const UDP_PAYLOAD_CONTEXT_ID: u64 = 0x00;
 pub const CONTEXT_ID_VARINT_LEN: usize = varint_len(UDP_PAYLOAD_CONTEXT_ID);
 pub const MAX_STREAMS: u64 = 1000;
-/// Default TLS key exchange groups in preference order.
-pub const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768:X25519:P-256:P-384";
+/// Default TLS key agreement group.
+pub const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768";
 pub(crate) const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 
 /// Read TLS_CURVES_LIST, using the built-in group list only when it is unset.

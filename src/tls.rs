@@ -86,11 +86,11 @@ mod tests {
 
     #[test]
     fn context_advertises_only_the_configured_groups() {
+        assert_eq!(advertised_groups(crate::DEFAULT_TLS_CURVES_LIST), [0x11ec]);
         assert_eq!(
-            advertised_groups(crate::DEFAULT_TLS_CURVES_LIST),
+            advertised_groups("X25519MLKEM768:X25519:P-256:P-384"),
             [0x11ec, 0x001d, 0x0017, 0x0018]
         );
-        assert_eq!(advertised_groups("X25519MLKEM768"), [0x11ec]);
         assert_eq!(advertised_groups("X25519:P-256"), [0x001d, 0x0017]);
     }
 
