@@ -38,50 +38,63 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
 
-    /// Send all relay-to-client UDP payloads in reliable DATAGRAM capsules.
+    /// Force relay-to-client UDP replies to use reliable DATAGRAM capsules.
     #[arg(long)]
     pub reliable: bool,
 
-    /// Time allowed for destination DNS resolution and, for TCP tunnels, connecting to the destination.
+    /// Timeout in seconds for peer settings, destination DNS, or establishing a TCP connection.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub connect_timeout: u64,
 
-    /// Allowed destination ports, or "all"; explicit values replace the environment/default list.
-    #[arg(long = "connect-port", env = "RELAY_CONNECT_PORTS", value_name = "PORT|all", value_delimiter = ',', default_values = ["53", "80", "443"])]
-    pub connect_ports: Vec<ConnectPort>,
+    /// Allowed destination ports. Repeat the flag or separate ports with commas. An empty value allows every port.
+    #[arg(
+        long = "connect-port",
+        env = "RELAY_CONNECT_PORTS",
+        value_name = "PORTS",
+        default_value = "53,80,443"
+    )]
+    pub connect_ports: Vec<ConnectPorts>,
 
     /// Log verbosity.
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
     pub log_level: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectPort {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectPorts {
     All,
-    Port(NonZeroU16),
+    Only(Vec<NonZeroU16>),
 }
 
-impl FromStr for ConnectPort {
+impl FromStr for ConnectPorts {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "all" {
+        if value.is_empty() {
             return Ok(Self::All);
         }
-        value
-            .parse::<NonZeroU16>()
-            .map(Self::Port)
-            .map_err(|_| "expected 'all' or a port from 1 to 65535")
+        let mut all = false;
+        let mut ports = Vec::new();
+        for entry in value.split(',') {
+            if entry == "all" {
+                all = true;
+            } else {
+                let port = entry.parse::<NonZeroU16>().map_err(|_| {
+                    "expected ports from 1 to 65535, or an empty value to allow every port"
+                })?;
+                ports.push(port);
+            }
+        }
+        Ok(if all { Self::All } else { Self::Only(ports) })
     }
 }
 
-impl ConnectPort {
-    pub fn allows(self, port: u16) -> bool {
-        port != 0
-            && match self {
-                Self::All => true,
-                Self::Port(allowed) => allowed.get() == port,
-            }
+impl ConnectPorts {
+    pub fn allows(&self, port: u16) -> bool {
+        NonZeroU16::new(port).is_some_and(|port| match self {
+            Self::All => true,
+            Self::Only(ports) => ports.contains(&port),
+        })
     }
 }
 
@@ -89,55 +102,47 @@ impl ConnectPort {
 mod tests {
     use super::*;
 
+    fn parse_relay(options: &[&str]) -> Result<RelayArgs, clap::Error> {
+        let Command::Relay(args) = Cli::try_parse_from(
+            [
+                "nada",
+                "relay",
+                "--cert",
+                "unused-cert",
+                "--key",
+                "unused-key",
+            ]
+            .into_iter()
+            .chain(options.iter().copied()),
+        )?
+        .command;
+        Ok(args)
+    }
+
+    fn allows(args: &RelayArgs, port: u16) -> bool {
+        args.connect_ports.iter().any(|rule| rule.allows(port))
+    }
+
     #[test]
     fn relay_ports_are_explicit_and_replace_defaults() {
-        let Command::Relay(default) = Cli::try_parse_from([
-            "nada",
-            "relay",
-            "--cert",
-            "unused-cert",
-            "--key",
-            "unused-key",
-        ])
-        .unwrap()
-        .command;
+        let default = parse_relay(&[]).unwrap();
         assert_eq!(default.listen, "[::1]:443".parse::<SocketAddr>().unwrap());
         assert_eq!(
             default.connect_ports,
-            [53, 80, 443].map(|port| ConnectPort::Port(NonZeroU16::new(port).unwrap()))
+            ["53,80,443".parse::<ConnectPorts>().unwrap()]
         );
-        let Command::Relay(custom) = Cli::try_parse_from([
-            "nada",
-            "relay",
-            "--cert",
-            "unused-cert",
-            "--key",
-            "unused-key",
-            "--connect-port",
-            "53",
-            "--connect-port",
-            "8443",
-        ])
-        .unwrap()
-        .command;
-        assert_eq!(
-            custom.connect_ports,
-            [53, 8443].map(|port| ConnectPort::Port(NonZeroU16::new(port).unwrap()))
-        );
-        let Command::Relay(comma_separated) = Cli::try_parse_from([
-            "nada",
-            "relay",
-            "--cert",
-            "unused-cert",
-            "--key",
-            "unused-key",
-            "--connect-port",
-            "53,8443",
-        ])
-        .unwrap()
-        .command;
-        assert_eq!(comma_separated.connect_ports, custom.connect_ports);
-        for port in [
+
+        for options in [
+            &["--connect-port", "53", "--connect-port", "8443"][..],
+            &["--connect-port", "53,8443"][..],
+        ] {
+            let custom = parse_relay(options).unwrap();
+            assert!(allows(&custom, 53));
+            assert!(allows(&custom, 8443));
+            assert!(!allows(&custom, 443));
+        }
+
+        for value in [
             "0",
             "65536",
             "-1",
@@ -146,58 +151,26 @@ mod tests {
             "53,invalid",
             "*",
             "1-65535",
+            ",",
+            "53,",
+            ",53",
+            "53,,443",
         ] {
-            assert!(Cli::try_parse_from([
-                "nada",
-                "relay",
-                "--cert",
-                "unused-cert",
-                "--key",
-                "unused-key",
-                "--connect-port",
-                port,
-            ])
-            .is_err());
+            assert!(parse_relay(&["--connect-port", value]).is_err(), "{value}");
         }
     }
 
     #[test]
-    fn relay_all_ports_and_explicit_overrides() {
-        let Command::Relay(all) = Cli::try_parse_from([
-            "nada",
-            "relay",
-            "--cert",
-            "unused-cert",
-            "--key",
-            "unused-key",
-            "--connect-port",
-            "all",
-        ])
-        .unwrap()
-        .command;
-        assert_eq!(all.connect_ports, [ConnectPort::All]);
-        for port in 1..=u16::MAX {
-            assert!(all.connect_ports.iter().any(|rule| rule.allows(port)));
+    fn an_explicitly_empty_port_list_allows_all_ports() {
+        for value in ["", "all"] {
+            let all = parse_relay(&["--connect-port", value]).unwrap();
+            assert_eq!(all.connect_ports, [ConnectPorts::All]);
+            assert!((1..=u16::MAX).all(|port| allows(&all, port)));
+            assert!(!allows(&all, 0));
         }
-        assert!(!ConnectPort::All.allows(0));
 
-        let Command::Relay(restricted) = Cli::try_parse_from([
-            "nada",
-            "relay",
-            "--cert",
-            "unused-cert",
-            "--key",
-            "unused-key",
-            "--connect-port",
-            "443",
-        ])
-        .unwrap()
-        .command;
-        assert_eq!(
-            restricted.connect_ports,
-            [ConnectPort::Port(NonZeroU16::new(443).unwrap())]
-        );
-        assert!(restricted.connect_ports[0].allows(443));
-        assert!(!restricted.connect_ports[0].allows(4432));
+        let restricted = parse_relay(&["--connect-port", "443"]).unwrap();
+        assert!(allows(&restricted, 443));
+        assert!(!allows(&restricted, 4432));
     }
 }

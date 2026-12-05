@@ -16,7 +16,7 @@ pub struct Transport<'a> {
     pub connection: &'a noq::Connection,
     pub settings: watch::Receiver<Option<bool>>,
     pub flow: DatagramFlow,
-    pub reliable: bool,
+    pub force_reliable: bool,
 }
 
 pub async fn forward(
@@ -27,23 +27,18 @@ pub async fn forward(
     mut transport: Transport<'_>,
 ) -> TunnelResult {
     let id = send.send_id();
-    if !transport.reliable {
-        let header_len = octets::varint_len(id.into_inner() / 4) + CONTEXT_ID_VARINT_LEN;
-        let peer_support = matches!(
-            timeout(connect_timeout, transport.settings.wait_for(Option::is_some)).await,
-            Ok(Ok(setting)) if *setting == Some(true)
-        );
-        if !peer_support
-            || !transport
-                .connection
-                .max_datagram_size()
-                .is_some_and(|size| size >= header_len)
-        {
-            return reply(send, receive, StatusCode::NOT_IMPLEMENTED, None)
-                .await
-                .map_err(connect_error);
-        }
-    }
+    let header_len = octets::varint_len(id.into_inner() / 4) + CONTEXT_ID_VARINT_LEN;
+    let quic_datagrams_available = transport
+        .connection
+        .max_datagram_size()
+        .is_some_and(|size| size >= header_len);
+    let send_capsules = use_capsules(
+        transport.force_reliable,
+        quic_datagrams_available,
+        &mut transport.settings,
+        connect_timeout,
+    )
+    .await;
 
     let target = match destination {
         Destination::Address(address) => address,
@@ -90,13 +85,30 @@ pub async fn forward(
         .headers_mut()
         .insert("capsule-protocol", HeaderValue::from_static("?1"));
     send.send_response(response).await.map_err(connect_error)?;
-    tracing::debug!(stream_id = %id, %target, reliable = transport.reliable, "UDP tunnel established");
+    tracing::debug!(stream_id = %id, %target, reliable = send_capsules, "UDP tunnel established");
 
     tokio::select! {
         result = from_client(receive, &socket, &mut transport.flow) => result?,
-        result = from_target(send, &socket, transport.connection, id, transport.reliable) => result?,
+        result = from_target(send, &socket, transport.connection, id, send_capsules) => result?,
     }
     send.finish().await.map_err(connect_error)
+}
+
+async fn use_capsules(
+    force_reliable: bool,
+    quic_datagrams_available: bool,
+    settings: &mut watch::Receiver<Option<bool>>,
+    connect_timeout: Duration,
+) -> bool {
+    if force_reliable || !quic_datagrams_available {
+        return true;
+    }
+
+    // A request can arrive before the peer's SETTINGS on its separate control stream.
+    !matches!(
+        timeout(connect_timeout, settings.wait_for(Option::is_some)).await,
+        Ok(Ok(setting)) if *setting == Some(true)
+    )
 }
 
 async fn from_client(
@@ -134,7 +146,7 @@ async fn from_target(
     socket: &UdpSocket,
     connection: &noq::Connection,
     id: StreamId,
-    reliable: bool,
+    send_capsules: bool,
 ) -> TunnelResult {
     let mut buffer = vec![0; 65_536];
     loop {
@@ -143,7 +155,7 @@ async fn from_target(
             continue;
         }
         let payload = &buffer[..count];
-        if reliable {
+        if send_capsules {
             send.send_data(dgram_capsule_from_udp_payload(payload))
                 .await
                 .map_err(connect_error)?;
@@ -217,5 +229,40 @@ fn set_dont_fragment(socket: &UdpSocket, target: SocketAddr) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uses_datagrams_only_when_negotiated_and_reliable_is_unset() {
+        for (force, quic, http, expected) in [
+            (false, true, Some(true), false),
+            (false, true, Some(false), true),
+            (false, false, Some(true), true),
+            (true, true, Some(true), true),
+            (false, true, None, true),
+        ] {
+            let (_send, mut settings) = watch::channel(http);
+            assert_eq!(
+                use_capsules(force, quic, &mut settings, Duration::ZERO).await,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_peer_datagram_settings_before_selecting_a_mode() {
+        let (send, mut settings) = watch::channel(None);
+        let mode = use_capsules(false, true, &mut settings, Duration::from_secs(5));
+        let peer_settings = async {
+            tokio::task::yield_now().await;
+            send.send(Some(true)).unwrap();
+        };
+
+        let (capsules, ()) = tokio::join!(mode, peer_settings);
+        assert!(!capsules);
     }
 }

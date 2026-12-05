@@ -32,7 +32,8 @@ cp env-examples.sh env.sh
 Edit `env.sh` for your deployment, setting:
 
 - `RELAY_PORT` to the listen port and `RELAY_ADDRESS` to the full bind address, such as `[::1]:${RELAY_PORT}`.
-- `RELAY_CONNECT_PORTS` to the allowed destination ports. Defaults are `53,80,443`.
+- `RELAY_CONNECT_PORTS` to the allowed destination ports. Defaults are `53,80,443`. Set `RELAY_CONNECT_PORTS=""`
+to allow every destination port.
 - `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate chain and private key.
 
 Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay.
@@ -46,13 +47,14 @@ The relay accepts IP addresses and DNS names for both CONNECT and CONNECT-UDP.
 CONNECT-UDP uses the `/.well-known/masque/udp/{target_host}/{target_port}/` URI template.
 See `nada relay --help` for options.
 
-### UDP transmission
+### Reliable vs. unreliable transmission
 
-The relay sends UDP replies in QUIC DATAGRAM frames by default. This mode
-requires the peer to negotiate HTTP/3 Datagrams. With `--reliable`, the relay
-sends replies in DATAGRAM capsules over the request stream. It accepts both
-encodings in either mode, subject to HTTP/3 Datagram negotiation. TCP CONNECT
-always uses reliable HTTP/3 DATA.
+The relay sends CONNECT-UDP replies in QUIC DATAGRAM frames when HTTP/3
+Datagrams are negotiated and available. Otherwise, it sends reliable DATAGRAM
+capsules over the request stream. Use `--reliable` to send replies in capsules
+despite peer support for QUIC DATAGRAM frames.  
+
+CONNECT always uses reliable HTTP/3 DATA.
 
 ### Encryption
 

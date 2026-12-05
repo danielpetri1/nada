@@ -2,7 +2,7 @@ mod tcp;
 mod udp;
 
 use crate::{
-    args::{ConnectPort, RelayArgs},
+    args::{ConnectPorts, RelayArgs},
     destination::{masque_target, tcp_target, usable_address, Destination},
     dgrams::DatagramRouter,
     h3_noq::{self, RequestControl},
@@ -39,7 +39,7 @@ type TunnelResult = Result<(), (Code, Error)>;
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
-    tracing::info!(address = %endpoint.local_addr()?, reliable = args.reliable, "HTTP/3 relay listening");
+    tracing::info!(address = %endpoint.local_addr()?, force_reliable = args.reliable, "HTTP/3 relay listening");
 
     let args = Arc::new(args);
     let mut connections = JoinSet::new();
@@ -184,7 +184,7 @@ async fn serve_request(
                         connection: &connection,
                         settings,
                         flow,
-                        reliable: args.reliable,
+                        force_reliable: args.reliable,
                     }).await
                 }
             }
@@ -246,7 +246,7 @@ enum RequestTarget {
 
 fn request_target(
     request: &Request<()>,
-    ports: &[ConnectPort],
+    ports: &[ConnectPorts],
 ) -> Result<RequestTarget, StatusCode> {
     let uri = request.uri();
     let protocol = request.extensions().get::<Protocol>();
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn extended_connect_routes_only_connect_udp() {
-        let allowed = [ConnectPort::All];
+        let allowed = [ConnectPorts::All];
         let uri = "https://relay.example/.well-known/masque/udp/192.0.2.1/53/";
         let udp = request(uri, Some(Protocol::CONNECT_UDP));
         assert_eq!(
@@ -368,7 +368,7 @@ mod tests {
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         assert_eq!(
-            request_target(&request, &[ConnectPort::All]),
+            request_target(&request, &[ConnectPorts::All]),
             Err(StatusCode::BAD_REQUEST)
         );
     }
