@@ -81,6 +81,16 @@ where
     type RecvStream = RecvStream;
     type OpenStreams = OpenStreams;
 
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+        let recv = ready!(self.incoming_uni.poll_next_unpin(cx))
+            .expect("self.incoming_uni BoxStream never returns None")
+            .map_err(convert_connection_error)?;
+        Poll::Ready(Ok(Self::RecvStream::new(recv)))
+    }
+
     fn poll_accept_bidi(
         &mut self,
         cx: &mut task::Context<'_>,
@@ -99,16 +109,6 @@ where
             send,
             recv: Self::RecvStream::new(recv),
         }))
-    }
-
-    fn poll_accept_recv(
-        &mut self,
-        cx: &mut task::Context<'_>,
-    ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-        let recv = ready!(self.incoming_uni.poll_next_unpin(cx))
-            .expect("self.incoming_uni BoxStream never returns None")
-            .map_err(convert_connection_error)?;
-        Poll::Ready(Ok(Self::RecvStream::new(recv)))
     }
 
     fn opener(&self) -> Self::OpenStreams {
@@ -144,8 +144,8 @@ impl<B> quic::OpenStreams<B> for Connection
 where
     B: Buf,
 {
-    type SendStream = SendStream<B>;
     type BidiStream = BidiStream<B>;
+    type SendStream = SendStream<B>;
 
     fn poll_open_bidi(
         &mut self,
@@ -180,8 +180,8 @@ impl<B> quic::OpenStreams<B> for OpenStreams
 where
     B: Buf,
 {
-    type SendStream = SendStream<B>;
     type BidiStream = BidiStream<B>;
+    type SendStream = SendStream<B>;
 
     fn poll_open_bidi(
         &mut self,
@@ -456,6 +456,21 @@ where
         Poll::Ready(Ok(()))
     }
 
+    fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
+        if self.writing.is_some() {
+            // This can only happen if the traits are misused by h3 itself
+            // If this happens log an error and close the connection with H3_INTERNAL_ERROR
+
+            return Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::InternalError(
+                    "internal error in the http stack".to_string(),
+                ),
+            });
+        }
+        self.writing = Some(data.into());
+        Ok(())
+    }
+
     fn poll_finish(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         // Flush whatever `send_data` buffered before sending FIN, otherwise the tail of the
         // last frame is dropped and the peer sees a truncated stream.
@@ -471,21 +486,6 @@ where
         let _ = self
             .stream
             .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
-    }
-
-    fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
-        if self.writing.is_some() {
-            // This can only happen if the traits are misused by h3 itself
-            // If this happens log an error and close the connection with H3_INTERNAL_ERROR
-
-            return Err(StreamErrorIncoming::ConnectionErrorIncoming {
-                connection_error: ConnectionErrorIncoming::InternalError(
-                    "internal error in the http stack".to_string(),
-                ),
-            });
-        }
-        self.writing = Some(data.into());
-        Ok(())
     }
 
     fn send_id(&self) -> StreamId {

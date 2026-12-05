@@ -1,3 +1,5 @@
+//! Capsule Protocol implementation by Alexander Fink
+
 use crate::dgrams::{decode_dgram, CONTEXT_ID_VARINT_LEN, MAX_UDP_PAYLOAD, UDP_PAYLOAD_CONTEXT_ID};
 use bytes::{Buf, Bytes, BytesMut};
 use octets::{varint_len, Octets, OctetsMut};
