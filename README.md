@@ -31,9 +31,9 @@ cp env-examples.sh env.sh
 
 Edit `env.sh` for your deployment, setting:
 
-- `RELAY_PORT` to the listen port and `RELAY_ADDRESS` to the full bind address, for example `[::1]:${RELAY_PORT}`.
+- `RELAY_PORT` to the listen port and `RELAY_ADDRESS` to the full bind address, such as `[::1]:${RELAY_PORT}`.
 - `RELAY_CONNECT_PORTS` to the allowed destination ports. Defaults are `53,80,443`.
-- `RELAY_CERT` and `RELAY_KEY` to the paths of your PEM certificate chain and private key.
+- `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate chain and private key.
 
 Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay.
 
@@ -54,13 +54,12 @@ sends replies in DATAGRAM capsules over the request stream. It accepts both
 encodings in either mode, subject to HTTP/3 Datagram negotiation. TCP CONNECT
 always uses reliable HTTP/3 DATA.
 
-### TLS and priority
+### Encryption
 
 TLS 1.3 key agreement requires `X25519MLKEM768`, which combines X25519 with
 [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
 
-The relay reads each CONNECT or CONNECT-UDP request's HTTP `Priority` field
-and applies its urgency and incrementality to the response stream. The defaults
-are urgency 3 and non-incremental delivery. For example, `Priority: u=2, i`
-requests higher urgency and incremental delivery. QUIC DATAGRAM frames are
-outside the stream scheduler.
+### Prioritization
+
+The relay reads the HTTP `Priority` field of each CONNECT or CONNECT-UDP request and applies its urgency and
+incrementality to the response stream. QUIC DATAGRAM frames are not affected by stream scheduling.
