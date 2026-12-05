@@ -62,9 +62,10 @@ TLS 1.3 key agreement requires `X25519MLKEM768`, which combines X25519 with
 
 ### Tunnel prioritization
 
-Response streams default to EPS urgency 3 with incrementality enabled. The
-relay applies valid urgency and incrementality values from the request's HTTP
-`Priority` field. QUIC DATAGRAM frames are outside stream scheduling.
+The relay applies urgency and incrementality values from the request's HTTP `Priority` field.
+Response streams are multiplexed by default. 
+
+QUIC DATAGRAM frames are not affected by the prioritization mechanism.
 
 ## Experimental features
 

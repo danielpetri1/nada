@@ -14,6 +14,7 @@ use h3::{
     error::{Code, StreamError},
     ext::Protocol,
     frame::FrameStream,
+    quic::StreamId,
     server::{self, RequestResolver, RequestStream},
     stream::BufRecvStream,
     ConnectionState,
@@ -27,7 +28,7 @@ use std::{
     net::SocketAddr,
     pin::pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::lookup_host, sync::watch, task::JoinSet};
 
@@ -36,6 +37,8 @@ type Resolver = RequestResolver<h3_noq::Connection, Bytes>;
 type RequestSend = RequestStream<h3_noq::SendStream<Bytes>, Bytes>;
 type RequestRecv = RequestStream<h3_noq::RecvStream, Bytes>;
 type TunnelResult = Result<(), (Code, Error)>;
+
+const DATAGRAM_READ_BATCH: usize = 32;
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
@@ -85,9 +88,10 @@ async fn accept_connection(incoming: noq::Incoming, args: Arc<RelayArgs>) -> Res
 
     let id = connection.stable_id();
     tracing::debug!(id, %peer, "HTTP/3 connection accepted");
-    let router = DatagramRouter::default();
+    let router = DatagramRouter::new(id);
     let (settings_send, mut settings) = watch::channel(None);
     let mut peer_datagrams = None;
+    let mut datagrams = [const { Bytes::new() }; DATAGRAM_READ_BATCH];
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -110,8 +114,9 @@ async fn accept_connection(incoming: noq::Incoming, args: Arc<RelayArgs>) -> Res
             Ok(()) = settings.changed(), if peer_datagrams.is_none() => {
                 peer_datagrams = *settings.borrow_and_update();
             }
-            received = connection.read_datagram(), if peer_datagrams == Some(true) => {
-                if let Err(error) = router.route(received?) {
+            received = connection.read_many_datagrams(&mut datagrams), if peer_datagrams == Some(true) => {
+                let count = received?;
+                if let Err(error) = router.route(datagrams[..count].iter_mut().map(std::mem::take)) {
                     connection.close(h3_code(Code::H3_DATAGRAM_ERROR), b"Invalid HTTP Datagram");
                     return Err(h3::error::internal_error::ErrorOrigin::from(error).into());
                 }
@@ -161,7 +166,8 @@ async fn serve_request(
     settings: watch::Receiver<Option<bool>>,
 ) -> Result<(), Error> {
     let (request, stream) = resolver.resolve_request().await?;
-    let id = stream.id();
+    let stream_id = stream.id();
+    let id = connection.stable_id();
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
@@ -177,9 +183,9 @@ async fn serve_request(
     let result = tokio::select! {
         result = async {
             match destination {
-                RequestTarget::Tcp(destination) => tcp::forward(destination, connect_timeout, &mut send, &mut receive).await,
+                RequestTarget::Tcp(destination) => tcp::forward(destination, connect_timeout, &mut send, &mut receive, id).await,
                 RequestTarget::Udp(destination) => {
-                    let flow = router.register(id);
+                    let flow = router.register(stream_id);
                     udp::forward(destination, connect_timeout, &mut send, &mut receive, udp::Transport {
                         connection: &connection,
                         settings,
@@ -189,7 +195,7 @@ async fn serve_request(
                 }
             }
         } => result,
-        error = peer_cancelled(stopped) => Err(connect_error(error)),
+        error = peer_cancelled(stopped) => Err(error),
     };
 
     if let Err((code, error)) = result {
@@ -200,15 +206,18 @@ async fn serve_request(
     Ok(())
 }
 
-async fn peer_cancelled(stopped: noq::Stopped) -> Error {
+async fn peer_cancelled(stopped: noq::Stopped) -> (Code, Error) {
     match stopped.await {
-        Ok(Some(code)) => io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("peer sent STOP_SENDING with code {code}"),
-        )
-        .into(),
+        Ok(Some(code)) => (
+            peer_close_code(code.into_inner().into()),
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("peer sent STOP_SENDING with code {code}"),
+            )
+            .into(),
+        ),
         Ok(None) => pending().await, // The response finished cleanly. The TCP upload can continue.
-        Err(error) => error.into(),
+        Err(error) => connect_error(error),
     }
 }
 
@@ -232,6 +241,61 @@ async fn reply(
 
 fn connect_error(error: impl Into<Error>) -> (Code, Error) {
     (Code::H3_CONNECT_ERROR, error.into())
+}
+
+fn stream_error(error: StreamError) -> (Code, Error) {
+    match error {
+        StreamError::RemoteTerminate { code } => (peer_close_code(code), error.into()),
+        _ => connect_error(error),
+    }
+}
+
+fn peer_close_code(code: Code) -> Code {
+    match code {
+        Code::H3_REQUEST_CANCELLED => code,
+        // RFC 9114 §8.1 treats unknown and unexpected codes as H3_NO_ERROR.
+        _ => Code::H3_NO_ERROR,
+    }
+}
+
+struct TunnelStats {
+    id: usize,
+    stream_id: StreamId,
+    started: Instant,
+    upload_bytes: u64,
+    download: DownloadStats,
+}
+
+#[derive(Default)]
+struct DownloadStats {
+    bytes: u64,
+    oversized_datagrams: u64,
+}
+
+impl TunnelStats {
+    fn new(id: usize, stream_id: StreamId) -> Self {
+        Self {
+            id,
+            stream_id,
+            started: Instant::now(),
+            upload_bytes: 0,
+            download: DownloadStats::default(),
+        }
+    }
+}
+
+impl Drop for TunnelStats {
+    fn drop(&mut self) {
+        tracing::debug!(
+            id = self.id,
+            stream_id = %self.stream_id,
+            duration_ms = self.started.elapsed().as_secs_f64() * 1_000.0,
+            upload_bytes = self.upload_bytes,
+            download_bytes = self.download.bytes,
+            oversized_datagrams = self.download.oversized_datagrams,
+            "Tunnel traffic"
+        );
+    }
 }
 
 fn h3_code(code: Code) -> VarInt {
@@ -371,5 +435,20 @@ mod tests {
             request_target(&request, &[ConnectPorts::All]),
             Err(StatusCode::BAD_REQUEST)
         );
+    }
+
+    #[test]
+    fn peer_termination_preserves_http_cancellation_and_normalizes_unknown_codes() {
+        for (code, expected) in [
+            (Code::H3_REQUEST_CANCELLED, Code::H3_REQUEST_CANCELLED),
+            (Code::H3_NO_ERROR, Code::H3_NO_ERROR),
+            (Code::from(0), Code::H3_NO_ERROR),
+        ] {
+            assert_eq!(peer_close_code(code), expected);
+            assert_eq!(
+                stream_error(StreamError::RemoteTerminate { code }).0,
+                expected
+            );
+        }
     }
 }

@@ -1,16 +1,25 @@
 use super::{
-    connect_error, reply, resolve_hostname, Destination, RequestRecv, RequestSend, TunnelResult,
+    connect_error, reply, resolve_hostname, stream_error, Destination, DownloadStats, RequestRecv,
+    RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
-    capsules::{dgram_capsule_from_udp_payload, CapsuleDeframer},
-    dgrams::{self, DatagramFlow, CONTEXT_ID_VARINT_LEN},
+    capsules::{append_datagram_capsule, CapsuleDeframer},
+    dgrams::{self, DatagramFlow, DatagramHeader},
     Error,
 };
-use bytes::Buf;
-use h3::{error::Code, quic::StreamId};
+use bytes::{Buf, BytesMut};
+use h3::error::Code;
 use http::{HeaderValue, Response, StatusCode};
 use std::{io, net::SocketAddr, time::Duration};
-use tokio::{net::UdpSocket, sync::watch, time::timeout};
+use tokio::{
+    net::UdpSocket,
+    sync::watch,
+    time::{error::Elapsed, timeout},
+};
+
+const UDP_READ_SIZE: usize = 65_536;
+const CAPSULE_BATCH_BYTES: usize = 32 * 1024;
+const CAPSULE_BATCH_PACKETS: usize = 32;
 
 pub struct Transport<'a> {
     pub connection: &'a noq::Connection,
@@ -26,72 +35,91 @@ pub async fn forward(
     receive: &mut RequestRecv,
     mut transport: Transport<'_>,
 ) -> TunnelResult {
-    let id = send.send_id();
-    let header_len = octets::varint_len(id.into_inner() / 4) + CONTEXT_ID_VARINT_LEN;
+    let id = transport.connection.stable_id();
+    let stream_id = send.send_id();
+    let header = DatagramHeader::new(stream_id);
     let quic_datagrams_available = transport
         .connection
         .max_datagram_size()
-        .is_some_and(|size| size >= header_len);
-    let send_capsules = use_capsules(
-        transport.force_reliable,
-        quic_datagrams_available,
-        &mut transport.settings,
-        connect_timeout,
-    )
-    .await;
-
-    let target = match destination {
-        Destination::Address(address) => address,
-        Destination::Hostname { host, port } => {
-            match timeout(connect_timeout, resolve_hostname(&host, port)).await {
-                Ok(Ok((address, _))) => address,
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "Could not resolve UDP target");
-                    return reply(
-                        send,
-                        receive,
-                        StatusCode::BAD_GATEWAY,
-                        Some("nada; error=dns_error"),
-                    )
-                    .await
-                    .map_err(connect_error);
-                }
-                Err(_) => {
-                    return reply(
-                        send,
-                        receive,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        Some("nada; error=dns_timeout"),
-                    )
-                    .await
-                    .map_err(connect_error);
-                }
-            }
-        }
+        .is_some_and(|size| size >= header.len());
+    let mode = async {
+        Ok(use_capsules(
+            transport.force_reliable,
+            quic_datagrams_available,
+            &mut transport.settings,
+            connect_timeout,
+        )
+        .await)
     };
-
-    let socket = match open_target_socket(target).await {
-        Ok(socket) => socket,
+    let (send_capsules, socket) = match tokio::try_join!(
+        mode,
+        connect_target(&destination, connect_timeout)
+    ) {
+        Ok(setup) => setup,
         Err(error) => {
-            tracing::debug!(%target, %error, "Could not open UDP target socket");
-            return reply(send, receive, StatusCode::BAD_GATEWAY, None)
+            let (status, proxy_status, error): (_, _, Error) = match error {
+                TargetError::Dns(error) => (
+                    StatusCode::BAD_GATEWAY,
+                    Some("nada; error=dns_error"),
+                    error.into(),
+                ),
+                TargetError::DnsTimeout(error) => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Some("nada; error=dns_timeout"),
+                    error.into(),
+                ),
+                TargetError::Socket(error) => (StatusCode::BAD_GATEWAY, None, error.into()),
+            };
+            tracing::debug!(id, %stream_id, target = ?destination, %error, "Could not open UDP target");
+            return reply(send, receive, status, proxy_status)
                 .await
-                .map_err(connect_error);
+                .map_err(stream_error);
         }
     };
 
+    let target = socket.peer_addr().map_err(connect_error)?;
     let mut response = Response::new(());
     response
         .headers_mut()
         .insert("capsule-protocol", HeaderValue::from_static("?1"));
-    send.send_response(response).await.map_err(connect_error)?;
-    tracing::debug!(stream_id = %id, %target, reliable = send_capsules, "UDP tunnel established");
-
-    tokio::select! {
-        result = from_client(receive, &socket, &mut transport.flow) => result?,
-        result = from_target(send, &socket, transport.connection, id, send_capsules) => result?,
+    send.send_response(response).await.map_err(stream_error)?;
+    let max_datagram_size = transport.connection.max_datagram_size();
+    let max_udp_payload = max_datagram_size.and_then(|size| size.checked_sub(header.len()));
+    tracing::debug!(
+        id,
+        %stream_id,
+        %target,
+        reliable = send_capsules,
+        ?max_datagram_size,
+        ?max_udp_payload,
+        "UDP tunnel established"
+    );
+    if !send_capsules && max_udp_payload.is_some_and(|size| size < 1200) {
+        tracing::debug!(id, %stream_id, ?max_udp_payload, "QUIC DATAGRAM payload limit is below 1200 bytes");
     }
-    send.finish().await.map_err(connect_error)
+
+    let mut stats = TunnelStats::new(id, stream_id);
+    {
+        let upload = from_client(
+            receive,
+            &socket,
+            &mut transport.flow,
+            &mut stats.upload_bytes,
+        );
+        let download_stats = &mut stats.download;
+        let download = async {
+            if send_capsules {
+                from_target_capsules(send, &socket, download_stats).await
+            } else {
+                from_target_datagrams(&socket, transport.connection, &header, download_stats).await
+            }
+        };
+        tokio::select! {
+            result = upload => result?,
+            result = download => result?,
+        }
+    }
+    send.finish().await.map_err(stream_error)
 }
 
 async fn use_capsules(
@@ -115,12 +143,13 @@ async fn from_client(
     receive: &mut RequestRecv,
     socket: &UdpSocket,
     flow: &mut DatagramFlow,
+    bytes: &mut u64,
 ) -> TunnelResult {
     let mut capsules = CapsuleDeframer::default();
     loop {
         tokio::select! {
             result = receive.recv_data() => {
-                let Some(mut data) = result.map_err(connect_error)? else {
+                let Some(mut data) = result.map_err(stream_error)? else {
                     return capsules.finish().map_err(message_error);
                 };
                 while data.has_remaining() {
@@ -128,49 +157,123 @@ async fn from_client(
                     capsules.feed(chunk).map_err(message_error)?;
                     data.advance(chunk.len());
                     while let Some(payload) = capsules.pop_udp_payload() {
-                        send_to_target(socket, &payload).await.map_err(connect_error)?;
+                        *bytes += send_to_target(socket, &payload).await.map_err(connect_error)? as u64;
                     }
                 }
             }
             Some(datagram) = flow.recv() => {
                 if let Some(payload) = dgrams::decode_dgram(&datagram).map_err(message_error)? {
-                    send_to_target(socket, payload).await.map_err(connect_error)?;
+                    *bytes += send_to_target(socket, payload).await.map_err(connect_error)? as u64;
                 }
             }
         }
     }
 }
 
-async fn from_target(
+async fn from_target_capsules(
     send: &mut RequestSend,
     socket: &UdpSocket,
-    connection: &noq::Connection,
-    id: StreamId,
-    send_capsules: bool,
+    stats: &mut DownloadStats,
 ) -> TunnelResult {
-    let mut buffer = vec![0; 65_536];
+    let mut buffer = vec![0; UDP_READ_SIZE];
+    let mut batch = BytesMut::new();
+    loop {
+        let mut count = socket.recv(&mut buffer).await.map_err(connect_error)?;
+        let mut bytes = 0;
+        let mut receive_result = Ok(());
+        for packet in 1..=CAPSULE_BATCH_PACKETS {
+            if count <= dgrams::MAX_UDP_PAYLOAD {
+                append_datagram_capsule(&mut batch, &buffer[..count]);
+                bytes += count as u64;
+            } else {
+                stats.oversized_datagrams += 1;
+            }
+            // Only drain packets already available. One capsule can cross the byte threshold.
+            if packet == CAPSULE_BATCH_PACKETS || batch.len() >= CAPSULE_BATCH_BYTES {
+                break;
+            }
+            match socket.try_recv(&mut buffer) {
+                Ok(ready) => count = ready,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    receive_result = Err(error);
+                    break;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let frame_len = batch.len();
+            send.send_data(batch.split().freeze())
+                .await
+                .map_err(stream_error)?;
+            stats.bytes += bytes;
+            batch.reserve(frame_len);
+        }
+        receive_result.map_err(connect_error)?;
+    }
+}
+
+async fn from_target_datagrams(
+    socket: &UdpSocket,
+    connection: &noq::Connection,
+    header: &DatagramHeader,
+    stats: &mut DownloadStats,
+) -> TunnelResult {
+    let mut buffer = vec![0; UDP_READ_SIZE];
     loop {
         let count = socket.recv(&mut buffer).await.map_err(connect_error)?;
-        if count > dgrams::MAX_UDP_PAYLOAD {
+        // The current limit includes the HTTP Datagram header and can change between calls.
+        if count > dgrams::MAX_UDP_PAYLOAD
+            || connection
+                .max_datagram_size()
+                .is_some_and(|max| count + header.len() > max)
+        {
+            stats.oversized_datagrams += 1;
             continue;
         }
-        let payload = &buffer[..count];
-        if send_capsules {
-            send.send_data(dgram_capsule_from_udp_payload(payload))
-                .await
-                .map_err(connect_error)?;
-        } else {
-            // Path MTU can change while a tunnel is active.
-            match connection.send_datagram(dgrams::encode(id, payload)) {
-                Ok(()) | Err(noq::SendDatagramError::TooLarge) => {}
-                Err(error) => return Err(connect_error(error)),
-            }
+        match connection.send_datagram(header.encode(&buffer[..count])) {
+            Ok(()) => stats.bytes += count as u64,
+            Err(noq::SendDatagramError::TooLarge) => stats.oversized_datagrams += 1,
+            Err(error) => return Err(connect_error(error)),
         }
     }
 }
 
 fn message_error(error: io::Error) -> (Code, Error) {
     (Code::H3_MESSAGE_ERROR, error.into())
+}
+
+enum TargetError {
+    Dns(io::Error),
+    DnsTimeout(Elapsed),
+    Socket(io::Error),
+}
+
+async fn connect_target(
+    destination: &Destination,
+    connect_timeout: Duration,
+) -> Result<UdpSocket, TargetError> {
+    let (first, remaining) = match destination {
+        Destination::Address(address) => {
+            return open_target_socket(*address)
+                .await
+                .map_err(TargetError::Socket);
+        }
+        Destination::Hostname { host, port } => {
+            timeout(connect_timeout, resolve_hostname(host, *port))
+                .await
+                .map_err(TargetError::DnsTimeout)?
+                .map_err(TargetError::Dns)?
+        }
+    };
+    let mut result = open_target_socket(first).await;
+    for address in remaining {
+        if result.is_ok() {
+            break;
+        }
+        result = open_target_socket(address).await;
+    }
+    result.map_err(TargetError::Socket)
 }
 
 async fn open_target_socket(target: SocketAddr) -> io::Result<UdpSocket> {
@@ -186,13 +289,12 @@ async fn open_target_socket(target: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-async fn send_to_target(socket: &UdpSocket, payload: &[u8]) -> io::Result<()> {
+async fn send_to_target(socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
     match socket.send(payload).await {
-        Ok(_) => Ok(()),
         // A payload that exceeds the target path's MTU is dropped per RFC 9298.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => Ok(()),
-        Err(error) => Err(error),
+        Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => Ok(0),
+        result => result,
     }
 }
 

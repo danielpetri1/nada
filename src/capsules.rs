@@ -10,34 +10,23 @@ const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 const DGRAM_CAPSULE_TYPE_LEN: usize = varint_len(CAPSULE_TYPE_DATAGRAM);
 const MAX_VARINT_SIZE_BYTES: usize = 8;
 
-/// Build a Datagram Capsule that carries a UDP payload
-pub fn dgram_capsule_from_udp_payload(udp_payload: &[u8]) -> Bytes {
-    // Calculate sizes upfront
-    // HTTP Datagram Payload = Context ID + UDP payload
-    let http_datagram_payload_len = CONTEXT_ID_VARINT_LEN + udp_payload.len();
-    let payload_len_varint_size = varint_len(http_datagram_payload_len as u64);
-
-    // Capsule = Type (CAPSULE_TYPE_DATAGRAM) + Length + HTTP Datagram Payload
-    let capsule_capacity =
-        DGRAM_CAPSULE_TYPE_LEN + payload_len_varint_size + http_datagram_payload_len;
-    let mut capsule = vec![0u8; capsule_capacity];
-    let mut o = OctetsMut::with_slice(&mut capsule);
-
-    // Write capsule type
-    o.put_varint(CAPSULE_TYPE_DATAGRAM)
-        .expect("failed to write Datagram capsule type");
-
-    // Write capsule length
-    o.put_varint(http_datagram_payload_len as u64)
-        .expect("failed to write Datagram capsule length");
-
-    // Write HTTP Datagram Payload directly (Context ID + UDP payload)
-    o.put_varint(UDP_PAYLOAD_CONTEXT_ID)
-        .expect("failed to write context ID");
-    o.put_bytes(udp_payload)
-        .expect("failed to write UDP payload");
-
-    Bytes::from(capsule)
+/// Append a Datagram Capsule without allocating a separate buffer for it.
+pub fn append_datagram_capsule(batch: &mut BytesMut, udp_payload: &[u8]) {
+    let mut header = [0; DGRAM_CAPSULE_TYPE_LEN + MAX_VARINT_SIZE_BYTES + CONTEXT_ID_VARINT_LEN];
+    let mut output = OctetsMut::with_slice(&mut header);
+    output
+        .put_varint(CAPSULE_TYPE_DATAGRAM)
+        .expect("capsule type fits");
+    output
+        .put_varint((CONTEXT_ID_VARINT_LEN + udp_payload.len()) as u64)
+        .expect("capsule length fits");
+    output
+        .put_varint(UDP_PAYLOAD_CONTEXT_ID)
+        .expect("context ID fits");
+    let header_len = output.off();
+    batch.reserve(header_len + udp_payload.len());
+    batch.extend_from_slice(&header[..header_len]);
+    batch.extend_from_slice(udp_payload);
 }
 
 /// Incrementally decodes capsules, preserving UDP message boundaries.
@@ -116,13 +105,19 @@ impl CapsuleDeframer {
 mod tests {
     use super::*;
 
+    fn dgram_capsule_from_udp_payload(payload: &[u8]) -> Bytes {
+        let mut capsule = BytesMut::new();
+        append_datagram_capsule(&mut capsule, payload);
+        capsule.freeze()
+    }
+
     #[test]
     fn fragmented_and_coalesced_capsules_preserve_empty_and_binary_payloads() {
         let expected = [vec![], vec![0, 255, 128], vec![42; MAX_UDP_PAYLOAD]];
-        let bytes: Vec<u8> = expected
-            .iter()
-            .flat_map(|p| dgram_capsule_from_udp_payload(p))
-            .collect();
+        let mut bytes = BytesMut::new();
+        for payload in &expected {
+            append_datagram_capsule(&mut bytes, payload);
+        }
         for chunk_size in [1, 2, 7, bytes.len()] {
             let mut decoder = CapsuleDeframer::default();
             for chunk in bytes.chunks(chunk_size) {
