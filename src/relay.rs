@@ -163,7 +163,7 @@ async fn serve_request(
     let (request, stream) = resolver.resolve_request().await?;
     let id = stream.id();
     let priority = Priority::from_headers(request.headers());
-    let stopped = control.set_priority(priority.transport_priority(), priority.incremental);
+    let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
     let destination = match request_target(&request, &args.connect_ports) {
         Ok(destination) => destination,

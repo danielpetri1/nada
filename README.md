@@ -38,8 +38,8 @@ to allow every destination port.
 
 Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay.
 
-```sh
-. ./env.sh
+```bash
+source ./env.sh
 nada relay
 ```
 
@@ -47,12 +47,11 @@ The relay accepts IP addresses and DNS names for both CONNECT and CONNECT-UDP.
 CONNECT-UDP uses the `/.well-known/masque/udp/{target_host}/{target_port}/` URI template.
 See `nada relay --help` for options.
 
-### Reliable vs. unreliable transmission
+### Reliable vs. unreliable tunnels
 
 The relay sends CONNECT-UDP replies in QUIC DATAGRAM frames when HTTP/3
 Datagrams are negotiated and available. Otherwise, it sends reliable DATAGRAM
-capsules over the request stream. Use `--reliable` to send replies in capsules
-despite peer support for QUIC DATAGRAM frames.  
+capsules over the request stream.
 
 CONNECT always uses reliable HTTP/3 DATA.
 
@@ -61,7 +60,12 @@ CONNECT always uses reliable HTTP/3 DATA.
 TLS 1.3 key agreement requires `X25519MLKEM768`, which combines X25519 with
 [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
 
-### Prioritization
+### Tunnel prioritization
 
-The relay reads the HTTP `Priority` field of each CONNECT or CONNECT-UDP request and applies its urgency and
-incrementality to the response stream. QUIC DATAGRAM frames are not affected by stream scheduling.
+Response streams default to EPS urgency 3 with incrementality enabled. The
+relay applies valid urgency and incrementality values from the request's HTTP
+`Priority` field. QUIC DATAGRAM frames are outside stream scheduling.
+
+## Experimental features
+
+Cooperative MASQUE extensions are available [here](https://github.com/danielpetri1/quiche/tree/nada).

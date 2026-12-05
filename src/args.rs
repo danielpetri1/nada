@@ -38,7 +38,7 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
 
-    /// Force relay-to-client UDP replies to use reliable DATAGRAM capsules.
+    /// Force CONNECT-UDP replies to use reliable DATAGRAM capsules.
     #[arg(long)]
     pub reliable: bool,
 
@@ -121,6 +121,12 @@ mod tests {
 
     fn allows(args: &RelayArgs, port: u16) -> bool {
         args.connect_ports.iter().any(|rule| rule.allows(port))
+    }
+
+    #[test]
+    fn reliable_is_an_explicit_relay_override() {
+        assert!(!parse_relay(&[]).unwrap().reliable);
+        assert!(parse_relay(&["--reliable"]).unwrap().reliable);
     }
 
     #[test]

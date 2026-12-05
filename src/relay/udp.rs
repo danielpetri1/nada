@@ -237,13 +237,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn uses_datagrams_only_when_negotiated_and_reliable_is_unset() {
+    async fn selects_capsules_for_the_override_or_missing_datagram_support() {
         for (force, quic, http, expected) in [
             (false, true, Some(true), false),
             (false, true, Some(false), true),
             (false, false, Some(true), true),
-            (true, true, Some(true), true),
             (false, true, None, true),
+            (true, true, Some(true), true),
         ] {
             let (_send, mut settings) = watch::channel(http);
             assert_eq!(

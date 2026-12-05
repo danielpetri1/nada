@@ -1,6 +1,7 @@
 //! HTTP/3 transport adapter for noq by Johann Höpfner
 #![deny(missing_docs)]
 
+use crate::prios::Priority;
 use std::{
     convert::TryInto,
     future::Future,
@@ -62,14 +63,14 @@ impl Connection {
 
 /// Controls for a newly accepted HTTP/3 request stream.
 pub struct RequestControl {
-    priority: Arc<OnceLock<(i32, bool)>>,
+    priority: Arc<OnceLock<Priority>>,
     stopped: noq::Stopped,
 }
 
 impl RequestControl {
     /// Set transport scheduling before sending the first response frame.
-    pub fn set_priority(self, priority: i32, incremental: bool) -> noq::Stopped {
-        let _ = self.priority.set((priority, incremental));
+    pub fn set_priority(self, priority: Priority) -> noq::Stopped {
+        let _ = self.priority.set(priority);
         self.stopped
     }
 }
@@ -417,7 +418,7 @@ fn convert_write_error_to_stream_error(error: noq::WriteError) -> StreamErrorInc
 pub struct SendStream<B: Buf> {
     stream: noq::SendStream,
     writing: Option<WriteBuf<B>>,
-    request_priority: Option<Arc<OnceLock<(i32, bool)>>>,
+    request_priority: Option<Arc<OnceLock<Priority>>>,
 }
 
 impl<B> SendStream<B>
@@ -440,9 +441,9 @@ where
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if let Some(ref mut data) = self.writing {
             if let Some(priority) = self.request_priority.take() {
-                let (urgency, incremental) = priority.get().copied().unwrap_or((0, false));
-                let _ = self.stream.set_priority(urgency);
-                let _ = self.stream.set_incremental(incremental);
+                let priority = priority.get().copied().unwrap_or_default();
+                let _ = self.stream.set_priority(priority.transport_priority());
+                let _ = self.stream.set_incremental(priority.incremental);
             }
             while data.has_remaining() {
                 let stream = Pin::new(&mut self.stream);
