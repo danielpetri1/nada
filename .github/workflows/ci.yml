@@ -38,7 +38,7 @@ jobs:
 
       - name: Check Bash syntax
         run: |
-          for script in build.sh env-examples.sh certs/generate.sh; do
+          for script in build.sh env-examples.sh; do
             bash -n "$script"
           done
 
