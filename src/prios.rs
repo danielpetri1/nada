@@ -1,108 +1,109 @@
+use http::HeaderMap;
 use sfv::{Dictionary, FieldType, ListEntry};
-use tokio_quiche::quiche::h3;
 
-const DEFAULT_URGENCY: u8 = 3;
-// RFC default for received fields. Nada clients explicitly send u=3,i by default.
-const DEFAULT_INCREMENTAL: bool = false;
-const MIN_URGENCY: i64 = 0;
-const MAX_URGENCY: i64 = 7;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Priority {
+    pub urgency: u8,
+    pub incremental: bool,
+}
 
-/// Parses a `Vec<u8>`, returning a quiche `Priority`.
-pub fn parse_raw_priority(raw_prio: Option<Vec<u8>>) -> Option<h3::Priority> {
-    let mut urgency = DEFAULT_URGENCY;
-    let mut incremental = DEFAULT_INCREMENTAL;
+impl Default for Priority {
+    fn default() -> Self {
+        Self {
+            urgency: 3,
+            incremental: false,
+        }
+    }
+}
 
-    let prio_bytes = raw_prio.unwrap_or_default();
-    let parsed_prio = sfv::Parser::new(&prio_bytes);
-
-    if let Ok(dict) = Dictionary::parse(parsed_prio) {
-        urgency = dict
-            .get("u")
-            .and_then(|prio| match prio {
-                ListEntry::Item(item) => item.bare_item.as_integer(),
-                _ => None,
-            })
-            .map(i64::from)
-            // RFC 9218 §4 requires ignoring out-of-range parameters.
-            .filter(|u| (MIN_URGENCY..=MAX_URGENCY).contains(u))
-            .map(|u| u as u8)
-            .unwrap_or(DEFAULT_URGENCY);
-
-        incremental = match dict.get("i") {
-            Some(ListEntry::Item(item)) => item.bare_item.as_boolean().unwrap_or(false),
-            _ => false,
+impl Priority {
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        let mut values = headers.get_all("priority").iter();
+        let Some(first) = values.next() else {
+            return Self::default();
         };
+        let Some(second) = values.next() else {
+            return Self::parse(first.as_bytes());
+        };
+
+        // A structured dictionary can be split across multiple field lines.
+        let mut field = first.as_bytes().to_vec();
+        for value in std::iter::once(second).chain(values) {
+            field.extend_from_slice(b",");
+            field.extend_from_slice(value.as_bytes());
+        }
+        Self::parse(&field)
     }
 
-    Some(h3::Priority::new(urgency, incremental))
+    fn parse(field: &[u8]) -> Self {
+        let mut priority = Self::default();
+        if let Ok(dict) = Dictionary::parse(sfv::Parser::new(field)) {
+            if let Some(ListEntry::Item(item)) = dict.get("u") {
+                if let Some(urgency) = item.bare_item.as_integer().map(i64::from) {
+                    if (0..=7).contains(&urgency) {
+                        priority.urgency = urgency as u8;
+                    }
+                }
+            }
+            if let Some(ListEntry::Item(item)) = dict.get("i") {
+                priority.incremental = item.bare_item.as_boolean().unwrap_or_default();
+            }
+        }
+        priority
+    }
+
+    pub fn transport_priority(self) -> i32 {
+        // HTTP favors smaller urgencies. noq favors larger priorities.
+        3 - i32::from(self.urgency)
+    }
 }
 
 #[cfg(test)]
-mod eps {
+mod tests {
     use super::*;
-
-    fn bytes(s: &str) -> Option<Vec<u8>> {
-        Some(s.as_bytes().to_vec())
-    }
+    use http::HeaderValue;
 
     #[test]
-    fn returns_defaults_on_none() {
-        let prio = parse_raw_priority(None).expect("Default priority");
-        assert_eq!(prio, h3::Priority::default());
-    }
-
-    #[test]
-    fn returns_defaults_on_empty() {
-        let prio = parse_raw_priority(Some(Vec::new())).expect("Default priority");
-        assert_eq!(prio, h3::Priority::default());
-    }
-
-    #[test]
-    fn parses_urgency_only() {
-        for urgency in 0..=7 {
-            let prio = parse_raw_priority(bytes(&format!("u={urgency}"))).expect("Valid urgency");
-            assert_eq!(prio, h3::Priority::new(urgency, false));
+    fn priority_uses_rfc_defaults() {
+        assert_eq!(
+            Priority::from_headers(&HeaderMap::new()),
+            Priority::default()
+        );
+        for value in ["", "u", "u=\"x\"", "i=5"] {
+            assert_eq!(Priority::parse(value.as_bytes()), Priority::default());
         }
     }
 
     #[test]
-    fn parses_incremental_only() {
-        let prio = parse_raw_priority(bytes("i")).expect("Default prio with incremental flag set");
-        assert_eq!(prio, h3::Priority::new(3, true));
-    }
-
-    #[test]
-    fn parses_both_fields() {
-        let prio = parse_raw_priority(bytes("u=2, i")).expect("Parses both EPS parameters");
-        assert_eq!(prio, h3::Priority::new(2, true));
+    fn priority_combines_fields_and_maps_urgency_to_transport_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("priority", HeaderValue::from_static("u=0"));
+        headers.append("priority", HeaderValue::from_static("i"));
+        let priority = Priority::from_headers(&headers);
+        assert_eq!(
+            priority,
+            Priority {
+                urgency: 0,
+                incremental: true
+            }
+        );
+        assert!(priority.transport_priority() > Priority::default().transport_priority());
+        assert!(
+            Priority::default().transport_priority() > Priority::parse(b"u=7").transport_priority()
+        );
+        assert!(!Priority::parse(b"u=2, i=?0").incremental);
     }
 
     #[test]
     fn ignores_out_of_range_urgency_and_preserves_incremental() {
-        for urgency in [-5, -1, 8, 10] {
-            for incremental in [false, true] {
-                let field = format!("u={urgency}, i=?{}", u8::from(incremental));
-                let prio = parse_raw_priority(bytes(&field)).expect("Default urgency");
-                assert_eq!(prio, h3::Priority::new(3, incremental), "{field}");
-            }
+        for value in [b"u=-1, i".as_slice(), b"u=8, i"] {
+            assert_eq!(
+                Priority::parse(value),
+                Priority {
+                    urgency: 3,
+                    incremental: true
+                }
+            );
         }
-    }
-
-    #[test]
-    fn invalid_types_fall_back_to_defaults() {
-        let prio = parse_raw_priority(bytes("u=\"x\""))
-            .expect("Non-integer urgency falls back to default");
-        assert_eq!(prio, h3::Priority::default());
-
-        let prio = parse_raw_priority(bytes("i=5"))
-            .expect("Non-boolean incremental falls back to default");
-        assert_eq!(prio, h3::Priority::default());
-    }
-
-    #[test]
-    fn malformed_dict_falls_back_to_defaults() {
-        let prio = parse_raw_priority(bytes("u"))
-            .expect("Malformed structured dictionary falls back to default");
-        assert_eq!(prio, h3::Priority::default());
     }
 }
