@@ -43,12 +43,6 @@ nada relay
 
 See `nada relay --help` for options.
 
-At the default `info` log level, Nada logs a heartbeat once a minute, even while
-idle. It reports uptime and open QUIC connections, along with totals for QUIC
-handshakes started, HTTP/3 connections established, and TCP and UDP tunnels
-opened. Use `--log-level debug` for individual connection and tunnel events.
-Logs use color on interactive terminals unless `NO_COLOR` is set to a nonempty value.
-
 ### Reliable vs. unreliable tunnels
 
 The relay sends CONNECT-UDP replies in QUIC DATAGRAM frames when HTTP/3
