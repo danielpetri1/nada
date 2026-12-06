@@ -27,10 +27,13 @@ use std::{
     io,
     net::SocketAddr,
     pin::pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-use tokio::{net::lookup_host, sync::watch, task::JoinSet};
+use tokio::{net::lookup_host, sync::watch, task::JoinSet, time};
 
 type H3 = server::Connection<h3_noq::Connection, Bytes>;
 type Resolver = RequestResolver<h3_noq::Connection, Bytes>;
@@ -39,12 +42,28 @@ type RequestRecv = RequestStream<h3_noq::RecvStream, Bytes>;
 type TunnelResult = Result<(), (Code, Error)>;
 
 const DATAGRAM_READ_BATCH: usize = 32;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+struct RelayState {
+    args: RelayArgs,
+    http3_connections: AtomicU64,
+    tcp_tunnels: AtomicU64,
+    udp_tunnels: AtomicU64,
+}
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
     tracing::info!(address = %endpoint.local_addr()?, force_reliable = args.reliable, "HTTP/3 relay listening");
 
-    let args = Arc::new(args);
+    let relay = Arc::new(RelayState {
+        args,
+        http3_connections: AtomicU64::default(),
+        tcp_tunnels: AtomicU64::default(),
+        udp_tunnels: AtomicU64::default(),
+    });
+    let started = time::Instant::now();
+    let mut heartbeat = time::interval_at(started + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut connections = JoinSet::new();
     let mut stopped = pin!(crate::stopped());
     loop {
@@ -53,12 +72,23 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
                 result?;
                 break;
             }
+            _ = heartbeat.tick() => {
+                tracing::info!(
+                    uptime_secs = started.elapsed().as_secs(),
+                    open_quic_connections = endpoint.open_connections(),
+                    quic_handshakes_started = endpoint.stats().accepted_handshakes,
+                    http3_connections = relay.http3_connections.load(Relaxed),
+                    tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
+                    udp_tunnels = relay.udp_tunnels.load(Relaxed),
+                    "Relay heartbeat"
+                );
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let args = args.clone();
+                let relay = relay.clone();
                 connections.spawn(async move {
                     let peer = incoming.remote_address();
-                    if let Err(error) = accept_connection(incoming, args).await {
+                    if let Err(error) = accept_connection(incoming, relay).await {
                         tracing::debug!(%peer, %error, "HTTP/3 connection ended");
                     }
                 });
@@ -76,7 +106,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     Ok(())
 }
 
-async fn accept_connection(incoming: noq::Incoming, args: Arc<RelayArgs>) -> Result<(), Error> {
+async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> Result<(), Error> {
     let peer = incoming.remote_address();
     let connection = incoming.await?;
     let mut http = server::builder()
@@ -87,6 +117,7 @@ async fn accept_connection(incoming: noq::Incoming, args: Arc<RelayArgs>) -> Res
         .await?;
 
     let id = connection.stable_id();
+    relay.http3_connections.fetch_add(1, Relaxed);
     tracing::debug!(id, %peer, "HTTP/3 connection accepted");
     let router = DatagramRouter::new(id);
     let (settings_send, mut settings) = watch::channel(None);
@@ -101,12 +132,14 @@ async fn accept_connection(incoming: noq::Incoming, args: Arc<RelayArgs>) -> Res
                     return Ok(());
                 };
                 let stream_id = resolver.frame_stream.id();
-                let arguments = args.clone();
+                let relay = relay.clone();
                 let connection = connection.clone();
                 let router = router.clone();
                 let settings = settings.clone();
                 requests.spawn(async move {
-                    if let Err(error) = serve_request(resolver, control, &arguments, connection, router, settings).await {
+                    if let Err(error) =
+                        serve_request(resolver, control, &relay, connection, router, settings).await
+                    {
                         tracing::debug!(id, stream_id = %stream_id, %error, "Tunnel ended");
                     }
                 });
@@ -160,7 +193,7 @@ async fn accept_request(
 async fn serve_request(
     resolver: Resolver,
     control: RequestControl,
-    args: &RelayArgs,
+    relay: &RelayState,
     connection: noq::Connection,
     router: DatagramRouter,
     settings: watch::Receiver<Option<bool>>,
@@ -171,26 +204,29 @@ async fn serve_request(
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
-    let destination = match request_target(&request, &args.connect_ports) {
+    let destination = match request_target(&request, &relay.args.connect_ports) {
         Ok(destination) => destination,
         Err(status) => {
             reply(&mut send, &mut receive, status, None).await?;
             return Ok(());
         }
     };
-    let connect_timeout = Duration::from_secs(args.connect_timeout);
+    let connect_timeout = Duration::from_secs(relay.args.connect_timeout);
 
     let result = tokio::select! {
         result = async {
             match destination {
-                RequestTarget::Tcp(destination) => tcp::forward(destination, connect_timeout, &mut send, &mut receive, id).await,
+                RequestTarget::Tcp(destination) => {
+                    tcp::forward(destination, connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
+                }
                 RequestTarget::Udp(destination) => {
                     let flow = router.register(stream_id);
                     udp::forward(destination, connect_timeout, &mut send, &mut receive, udp::Transport {
                         connection: &connection,
                         settings,
                         flow,
-                        force_reliable: args.reliable,
+                        force_reliable: relay.args.reliable,
+                        established_tunnels: &relay.udp_tunnels,
                     }).await
                 }
             }

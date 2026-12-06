@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
   <title id="title">Nada</title>
-  <desc id="description">Your sovereign relay for post-quantum connectivity. Layered curved transport lines form a tunnel gradient around the empty-set symbol and Nada wordmark.</desc>
+  <desc id="description">Your sovereign post-quantum relay. Layered curved transport lines form a tunnel gradient around the empty-set symbol and Nada wordmark.</desc>
   <style>
     .wordmark { fill: currentColor; }
     .tagline { fill: currentColor; opacity: .7; }
@@ -50,8 +50,7 @@
       </g>
 
       <text class="tagline" x="640" y="455" font-size="40">
-        <tspan x="640">Your sovereign relay</tspan>
-        <tspan x="640" dy="47">for post-quantum connectivity.</tspan>
+        <tspan x="640">Your sovereign post-quantum relay</tspan>
       </text>
     </g>
   </defs>

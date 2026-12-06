@@ -10,7 +10,12 @@ use crate::{
 use bytes::{Buf, BytesMut};
 use h3::error::Code;
 use http::{HeaderValue, Response, StatusCode};
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
 use tokio::{
     net::UdpSocket,
     sync::watch,
@@ -26,6 +31,7 @@ pub struct Transport<'a> {
     pub settings: watch::Receiver<Option<bool>>,
     pub flow: DatagramFlow,
     pub force_reliable: bool,
+    pub established_tunnels: &'a AtomicU64,
 }
 
 pub async fn forward(
@@ -83,6 +89,7 @@ pub async fn forward(
         .headers_mut()
         .insert("capsule-protocol", HeaderValue::from_static("?1"));
     send.send_response(response).await.map_err(stream_error)?;
+    transport.established_tunnels.fetch_add(1, Relaxed);
     let max_datagram_size = transport.connection.max_datagram_size();
     let max_udp_payload = max_datagram_size.and_then(|size| size.checked_sub(header.len()));
     tracing::debug!(

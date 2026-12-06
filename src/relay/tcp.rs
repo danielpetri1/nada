@@ -4,7 +4,11 @@ use super::{
 };
 use bytes::{Buf, BytesMut};
 use http::{Response, StatusCode};
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -17,6 +21,7 @@ pub async fn forward(
     send: &mut RequestSend,
     receive: &mut RequestRecv,
     id: usize,
+    established_tunnels: &AtomicU64,
 ) -> TunnelResult {
     let stream_id = send.send_id();
     let socket = match timeout(connect_timeout, connect(&destination)).await {
@@ -42,6 +47,7 @@ pub async fn forward(
     send.send_response(Response::new(()))
         .await
         .map_err(stream_error)?;
+    established_tunnels.fetch_add(1, Relaxed);
     tracing::debug!(id, %stream_id, %address, "TCP tunnel established");
     let mut stats = TunnelStats::new(id, stream_id);
 
