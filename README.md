@@ -2,7 +2,7 @@
   <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
-Nada is a MASQUE relay that tunnels TCP and UDP over HTTP/3.
+Nada is a MASQUE relay that securely tunnels TCP and UDP over HTTP/3.
 
 ## Technology stack
 
@@ -18,8 +18,6 @@ Nada is based on:
 - [HTTP Datagrams and the Capsule Protocol](https://datatracker.ietf.org/doc/rfc9297/) (RFC 9297)
 
 Please cite [CITATION.cff](CITATION.cff) if you use Nada in your research.
-
-Nada is **not** intended for production.
 
 ## Run
 
@@ -43,13 +41,7 @@ source ./env.sh
 nada relay
 ```
 
-The relay accepts IP addresses and DNS names for both CONNECT and CONNECT-UDP.
-CONNECT-UDP uses the `/.well-known/masque/udp/{target_host}/{target_port}/` URI template.
 See `nada relay --help` for options.
-
-Run `nada relay --qlog` to save a QUIC trace per connection. The relay creates
-the gitignored `qlog/` directory in the checkout used to build it and writes
-traces there. Set `--log-level` independently to control console output.
 
 ### Reliable vs. unreliable tunnels
 
@@ -59,9 +51,9 @@ capsules over the request stream.
 
 CONNECT always uses reliable HTTP/3 DATA.
 
-### Encryption
+### Hybrid post-quantum TLS key exchange
 
-TLS 1.3 key agreement requires `X25519MLKEM768`, which combines X25519 with
+TLS 1.3 key agreement **requires** `X25519MLKEM768`, which combines X25519 with
 [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
 
 ### Tunnel prioritization
