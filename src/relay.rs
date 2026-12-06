@@ -62,6 +62,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
         udp_tunnels: AtomicU64::default(),
     });
     let started = time::Instant::now();
+    log_heartbeat(&endpoint, &relay, 0);
     let mut heartbeat = time::interval_at(started + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut connections = JoinSet::new();
@@ -73,15 +74,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
                 break;
             }
             _ = heartbeat.tick() => {
-                tracing::info!(
-                    uptime_secs = started.elapsed().as_secs(),
-                    open_quic_connections = endpoint.open_connections(),
-                    quic_handshakes_started = endpoint.stats().accepted_handshakes,
-                    http3_connections = relay.http3_connections.load(Relaxed),
-                    tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
-                    udp_tunnels = relay.udp_tunnels.load(Relaxed),
-                    "Relay heartbeat"
-                );
+                log_heartbeat(&endpoint, &relay, started.elapsed().as_secs());
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -104,6 +97,18 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     endpoint.close(h3_code(Code::H3_NO_ERROR), b"Relay shutting down");
     endpoint.wait_idle().await;
     Ok(())
+}
+
+fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState, uptime_secs: u64) {
+    tracing::info!(
+        uptime_secs,
+        open_quic_connections = endpoint.open_connections(),
+        quic_handshakes_started = endpoint.stats().accepted_handshakes,
+        http3_connections = relay.http3_connections.load(Relaxed),
+        tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
+        udp_tunnels = relay.udp_tunnels.load(Relaxed),
+        "Heartbeat"
+    );
 }
 
 async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> Result<(), Error> {
