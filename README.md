@@ -53,8 +53,10 @@ CONNECT always uses reliable HTTP/3 DATA.
 
 ### Hybrid post-quantum TLS key exchange
 
-TLS 1.3 key agreement **requires** `X25519MLKEM768`, which combines X25519 with
-[ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+By default, TLS 1.3 key agreement requires `X25519MLKEM768`, which combines X25519
+with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+Set `TLS_CURVES_LIST` in `env.sh` to replace the default with a colon-separated
+list of groups, such as `X25519:P-256:P-384`.
 
 ### Tunnel prioritization
 

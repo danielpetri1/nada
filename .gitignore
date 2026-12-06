@@ -1,6 +1,7 @@
 **/target
 **/*.*qlog
 /qlog/
+/secrets/
 .idea/
 results/
 *.DS_Store

@@ -59,6 +59,10 @@ pub struct RelayArgs {
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
     pub log_level: String,
 
+    /// Append TLS session secrets to the checkout's secrets/tls-relay.key file.
+    #[arg(long)]
+    pub log_keys: bool,
+
     /// Write per-connection QUIC traces to the checkout's qlog/ directory.
     #[arg(long)]
     pub qlog: bool,

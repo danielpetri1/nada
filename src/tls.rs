@@ -1,19 +1,49 @@
 use crate::{args::RelayArgs, Error};
 use noq::{crypto::rustls::QuicServerConfig, ServerConfig, TransportConfig, VarInt};
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use std::{fs, io, sync::Arc, time::Duration};
+use rustls::{
+    crypto::{aws_lc_rs, CryptoProvider},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    KeyLog,
+};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::{
+    env,
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 const QLOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/qlog");
+const SECRETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/secrets");
+const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768";
 
 pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
+    let provider = match env::var("TLS_CURVES_LIST") {
+        Ok(curves) => crypto_provider(&curves),
+        Err(env::VarError::NotPresent) => crypto_provider(DEFAULT_TLS_CURVES_LIST),
+        Err(error) => Err(format!("invalid TLS_CURVES_LIST: {error}").into()),
+    }?;
     let certs = CertificateDer::pem_file_iter(&args.cert)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(&args.key)?;
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     tls.alpn_protocols.push(b"h3".to_vec());
+    if args.log_keys {
+        let key_log = TlsKeyLog::open(Path::new(SECRETS_DIR)).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not set up TLS key logging in {SECRETS_DIR}: {error}"),
+            )
+        })?;
+        tls.key_log = Arc::new(key_log);
+    }
 
     let mut transport = TransportConfig::default();
     transport
@@ -39,12 +69,69 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
     Ok(config)
 }
 
-fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    use rustls::crypto::aws_lc_rs;
+#[derive(Debug)]
+struct TlsKeyLog(Mutex<File>);
 
+impl TlsKeyLog {
+    fn open(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("tls-relay.key");
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&path)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+
+        eprintln!(
+            "WARNING: TLS key logging is enabled. Secrets written to {} can decrypt captured relay traffic.",
+            path.display()
+        );
+        Ok(Self(Mutex::new(file)))
+    }
+}
+
+impl KeyLog for TlsKeyLog {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        let mut line = String::from(label);
+        for bytes in [client_random, secret] {
+            line.push(' ');
+            for byte in bytes {
+                write!(line, "{byte:02x}").expect("writing to a string cannot fail");
+            }
+        }
+        line.push('\n');
+
+        if let Err(error) = self.0.lock().unwrap().write_all(line.as_bytes()) {
+            tracing::warn!(%error, "Could not write to TLS key log");
+        }
+    }
+}
+
+fn crypto_provider(curves: &str) -> Result<CryptoProvider, Error> {
     let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
-    provider
+    provider.kx_groups = curves
+        .split(':')
+        .map(|curve| {
+            let name = match curve {
+                "P-256" | "prime256v1" => "secp256r1",
+                "P-384" => "secp384r1",
+                _ => curve,
+            };
+            aws_lc_rs::ALL_KX_GROUPS
+                .iter()
+                .copied()
+                .find(|group| {
+                    group
+                        .name()
+                        .as_str()
+                        .is_some_and(|supported| supported.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(|| format!("invalid TLS_CURVES_LIST: unsupported group {curve:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(provider)
 }
 
 #[cfg(test)]
@@ -53,9 +140,34 @@ mod tests {
     use rustls::NamedGroup;
 
     #[test]
-    fn only_the_hybrid_group_is_enabled() {
-        let provider = crypto_provider();
+    fn only_the_hybrid_group_is_enabled_by_default() {
+        let provider = crypto_provider(DEFAULT_TLS_CURVES_LIST).unwrap();
         assert_eq!(provider.kx_groups.len(), 1);
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn configured_groups_replace_the_default() {
+        let provider = crypto_provider("X25519:P-256:P-384").unwrap();
+        let groups: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_group_lists_are_rejected() {
+        for curves in ["", "X25519:", "X25519MLKEM768:invalid"] {
+            assert!(crypto_provider(curves).is_err(), "{curves:?}");
+        }
     }
 }
