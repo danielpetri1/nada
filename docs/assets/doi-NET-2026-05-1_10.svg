@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="20" viewBox="0 0 192 20" role="img" aria-labelledby="title">
+  <title id="title">DOI 10.2313/NET-2026-05-1_10</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .label { fill: #484f58; }
+      .value { fill: #18659a; }
+    }
+  </style>
+  <rect class="value" width="192" height="20" rx="3" fill="#006da6"/>
+  <path class="label" d="M3 0h29v20H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3Z" fill="#555"/>
+  <g fill="#fff" font-family="Verdana, DejaVu Sans, sans-serif" font-size="11" text-anchor="middle">
+    <text x="16" y="14">DOI</text>
+    <text x="112" y="14">10.2313/NET-2026-05-1_10</text>
+  </g>
+</svg>
