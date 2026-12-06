@@ -111,7 +111,14 @@ pub async fn forward(
             if send_capsules {
                 from_target_capsules(send, &socket, download_stats).await
             } else {
-                from_target_datagrams(&socket, transport.connection, &header, download_stats).await
+                from_target_datagrams(
+                    &socket,
+                    transport.connection,
+                    &header,
+                    max_datagram_size,
+                    download_stats,
+                )
+                .await
             }
         };
         tokio::select! {
@@ -153,12 +160,14 @@ async fn from_client(
                     return capsules.finish().map_err(message_error);
                 };
                 while data.has_remaining() {
-                    let chunk = data.chunk();
-                    capsules.feed(chunk).map_err(message_error)?;
-                    data.advance(chunk.len());
-                    while let Some(payload) = capsules.pop_udp_payload() {
-                        *bytes += send_to_target(socket, &payload).await.map_err(connect_error)? as u64;
+                    let mut chunk = data.chunk();
+                    let len = chunk.len();
+                    while !chunk.is_empty() {
+                        if let Some(payload) = capsules.read(&mut chunk).map_err(message_error)? {
+                            *bytes += send_to_target(socket, payload).await.map_err(connect_error)? as u64;
+                        }
                     }
+                    data.advance(len);
                 }
             }
             Some(datagram) = flow.recv() => {
@@ -175,16 +184,17 @@ async fn from_target_capsules(
     socket: &UdpSocket,
     stats: &mut DownloadStats,
 ) -> TunnelResult {
-    let mut buffer = vec![0; UDP_READ_SIZE];
+    let mut buffer = Vec::with_capacity(UDP_READ_SIZE);
     let mut batch = BytesMut::new();
     loop {
-        let mut count = socket.recv(&mut buffer).await.map_err(connect_error)?;
+        buffer.clear();
+        socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
         let mut bytes = 0;
         let mut receive_result = Ok(());
         for packet in 1..=CAPSULE_BATCH_PACKETS {
-            if count <= dgrams::MAX_UDP_PAYLOAD {
-                append_datagram_capsule(&mut batch, &buffer[..count]);
-                bytes += count as u64;
+            if buffer.len() <= dgrams::MAX_UDP_PAYLOAD {
+                append_datagram_capsule(&mut batch, &buffer);
+                bytes += buffer.len() as u64;
             } else {
                 stats.oversized_datagrams += 1;
             }
@@ -192,8 +202,9 @@ async fn from_target_capsules(
             if packet == CAPSULE_BATCH_PACKETS || batch.len() >= CAPSULE_BATCH_BYTES {
                 break;
             }
-            match socket.try_recv(&mut buffer) {
-                Ok(ready) => count = ready,
+            buffer.clear();
+            match socket.try_recv_buf(&mut buffer) {
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => {
                     receive_result = Err(error);
@@ -217,23 +228,34 @@ async fn from_target_datagrams(
     socket: &UdpSocket,
     connection: &noq::Connection,
     header: &DatagramHeader,
+    mut max_size: Option<usize>,
     stats: &mut DownloadStats,
 ) -> TunnelResult {
-    let mut buffer = vec![0; UDP_READ_SIZE];
+    let mut buffer = Vec::with_capacity(UDP_READ_SIZE);
     loop {
-        let count = socket.recv(&mut buffer).await.map_err(connect_error)?;
-        // The current limit includes the HTTP Datagram header and can change between calls.
-        if count > dgrams::MAX_UDP_PAYLOAD
-            || connection
-                .max_datagram_size()
-                .is_some_and(|max| count + header.len() > max)
-        {
+        buffer.clear();
+        let count = socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
+        if count > dgrams::MAX_UDP_PAYLOAD {
             stats.oversized_datagrams += 1;
             continue;
         }
-        match connection.send_datagram(header.encode(&buffer[..count])) {
+
+        // Most packets fit the last known limit. Check again before dropping one in case it grew.
+        let size = count + header.len();
+        if max_size.is_some_and(|max| size > max) {
+            max_size = connection.max_datagram_size();
+            if max_size.is_some_and(|max| size > max) {
+                stats.oversized_datagrams += 1;
+                continue;
+            }
+        }
+        match connection.send_datagram(header.encode(&buffer)) {
             Ok(()) => stats.bytes += count as u64,
-            Err(noq::SendDatagramError::TooLarge) => stats.oversized_datagrams += 1,
+            Err(noq::SendDatagramError::TooLarge) => {
+                // Noq checks the live limit before enqueueing, including when the path MTU drops.
+                max_size = connection.max_datagram_size();
+                stats.oversized_datagrams += 1;
+            }
             Err(error) => return Err(connect_error(error)),
         }
     }

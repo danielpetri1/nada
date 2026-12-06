@@ -1,9 +1,9 @@
 //! Capsule Protocol implementation by Alexander Fink
 
 use crate::dgrams::{decode_dgram, CONTEXT_ID_VARINT_LEN, MAX_UDP_PAYLOAD, UDP_PAYLOAD_CONTEXT_ID};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::BytesMut;
 use octets::{varint_len, Octets, OctetsMut};
-use std::collections::VecDeque;
+use std::io;
 
 /// See RFC 9297, Section 3.5.
 const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
@@ -33,82 +33,110 @@ pub fn append_datagram_capsule(batch: &mut BytesMut, udp_payload: &[u8]) {
 /// Unknown capsule types/context IDs are skipped.
 #[derive(Default)]
 pub struct CapsuleDeframer {
-    buffer: BytesMut,
-    skip: u64,
-    udp_payloads: VecDeque<Bytes>,
+    header: [u8; 2 * MAX_VARINT_SIZE_BYTES],
+    header_len: usize,
+    remaining: u64,
+    is_datagram: bool,
+    partial_body: Vec<u8>,
 }
 
 impl CapsuleDeframer {
-    pub fn feed(&mut self, new_data: &[u8]) -> std::io::Result<()> {
-        // Limit temporary buffering even for large stream chunks.
-        for chunk in new_data.chunks(4096) {
-            self.buffer.extend_from_slice(chunk);
-            loop {
-                if self.skip != 0 {
-                    let n = self.skip.min(self.buffer.len() as u64) as usize;
-                    self.buffer.advance(n);
-                    self.skip -= n as u64;
-                    if self.skip != 0 {
-                        break;
-                    }
-                }
-                let mut input = Octets::with_slice(&self.buffer);
-                let Ok(kind) = input.get_varint() else {
-                    break;
-                };
-                let Ok(length) = input.get_varint() else {
-                    break;
-                };
-                let header_len = input.off();
-                // Skip unknown types and capsules too large to carry UDP, without buffering their bodies.
-                if kind != CAPSULE_TYPE_DATAGRAM
-                    || length > (MAX_UDP_PAYLOAD + MAX_VARINT_SIZE_BYTES) as u64
-                {
-                    self.buffer.advance(header_len);
-                    self.skip = length;
-                    continue;
-                }
-                let end = header_len + length as usize;
-                if self.buffer.len() < end {
-                    break;
-                }
-                let capsule = self.buffer.split_to(end).freeze();
-                let body = capsule.slice(header_len..);
-                if let Some(payload) = decode_dgram(&body)? {
-                    if payload.len() <= MAX_UDP_PAYLOAD {
-                        self.udp_payloads
-                            .push_back(body.slice(body.len() - payload.len()..));
-                    }
-                }
-            }
+    /// Consume part or all of one capsule. The caller keeps reading while input remains.
+    pub fn read<'a, 'input: 'a>(
+        &'a mut self,
+        input: &mut &'input [u8],
+    ) -> io::Result<Option<&'a [u8]>> {
+        if self.remaining == 0 {
+            self.partial_body.clear();
+            let Some((kind, length)) = self.read_header(input) else {
+                return Ok(None);
+            };
+            self.remaining = length;
+            self.is_datagram = kind == CAPSULE_TYPE_DATAGRAM
+                && length <= (MAX_UDP_PAYLOAD + MAX_VARINT_SIZE_BYTES) as u64;
         }
-        Ok(())
+
+        let count = self.remaining.min(input.len() as u64) as usize;
+        let (body, rest) = input.split_at(count);
+        *input = rest;
+        self.remaining -= count as u64;
+        if !self.is_datagram {
+            return Ok(None);
+        }
+
+        // Borrow a contiguous body directly. Only fragmented bodies need scratch space.
+        let body = if self.remaining == 0 && self.partial_body.is_empty() {
+            body
+        } else {
+            self.partial_body.extend_from_slice(body);
+            if self.remaining != 0 {
+                return Ok(None);
+            }
+            &self.partial_body
+        };
+        Ok(decode_dgram(body)?.filter(|payload| payload.len() <= MAX_UDP_PAYLOAD))
     }
 
-    pub fn finish(&self) -> std::io::Result<()> {
-        if self.buffer.is_empty() && self.skip == 0 {
+    pub fn finish(&self) -> io::Result<()> {
+        if self.header_len == 0 && self.remaining == 0 {
             Ok(())
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 "truncated capsule",
             ))
         }
     }
 
-    pub fn pop_udp_payload(&mut self) -> Option<Bytes> {
-        self.udp_payloads.pop_front()
+    fn read_header(&mut self, input: &mut &[u8]) -> Option<(u64, u64)> {
+        if self.header_len == 0 {
+            if let Some((kind, length, consumed)) = decode_header(input) {
+                *input = &input[consumed..];
+                return Some((kind, length));
+            }
+        }
+        while let Some((&byte, rest)) = input.split_first() {
+            *input = rest;
+            self.header[self.header_len] = byte;
+            self.header_len += 1;
+            if let Some((kind, length, _)) = decode_header(&self.header[..self.header_len]) {
+                self.header_len = 0;
+                return Some((kind, length));
+            }
+        }
+        None
     }
+}
+
+fn decode_header(bytes: &[u8]) -> Option<(u64, u64, usize)> {
+    let mut input = Octets::with_slice(bytes);
+    let kind = input.get_varint().ok()?;
+    let length = input.get_varint().ok()?;
+    Some((kind, length, input.off()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn dgram_capsule_from_udp_payload(payload: &[u8]) -> Bytes {
         let mut capsule = BytesMut::new();
         append_datagram_capsule(&mut capsule, payload);
         capsule.freeze()
+    }
+
+    fn read_chunk(
+        decoder: &mut CapsuleDeframer,
+        mut chunk: &[u8],
+        payloads: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        while !chunk.is_empty() {
+            if let Some(payload) = decoder.read(&mut chunk)? {
+                payloads.push(payload.to_vec());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -120,17 +148,39 @@ mod tests {
         }
         for chunk_size in [1, 2, 7, bytes.len()] {
             let mut decoder = CapsuleDeframer::default();
+            let mut payloads = Vec::new();
             for chunk in bytes.chunks(chunk_size) {
-                decoder.feed(chunk).unwrap();
+                read_chunk(&mut decoder, chunk, &mut payloads).unwrap();
             }
             decoder.finish().unwrap();
-            for payload in &expected {
-                assert_eq!(
-                    decoder.pop_udp_payload().as_deref(),
-                    Some(payload.as_slice())
-                );
+            assert_eq!(payloads, expected);
+        }
+    }
+
+    #[test]
+    fn contiguous_capsule_payloads_borrow_the_input() {
+        let encoded = dgram_capsule_from_udp_payload(b"udp");
+        let mut wide_header = [0; 20];
+        let mut output = OctetsMut::with_slice(&mut wide_header);
+        output.put_varint_with_len(0, 8).unwrap();
+        output.put_varint_with_len(4, 8).unwrap();
+        wide_header[17..].copy_from_slice(b"udp");
+
+        for encoded in [encoded.as_ref(), &wide_header] {
+            let header_len = encoded.len() - 4;
+            for header_split in 0..=header_len {
+                let (mut prefix, mut rest) = encoded.split_at(header_split);
+                let mut decoder = CapsuleDeframer::default();
+                if !prefix.is_empty() {
+                    assert!(decoder.read(&mut prefix).unwrap().is_none());
+                    assert!(prefix.is_empty());
+                }
+                let payload = decoder.read(&mut rest).unwrap().unwrap();
+                assert_eq!(payload, b"udp");
+                assert_eq!(payload.as_ptr(), encoded[header_len + 1..].as_ptr());
+                assert!(rest.is_empty());
+                decoder.finish().unwrap();
             }
-            assert!(decoder.pop_udp_payload().is_none());
         }
     }
 
@@ -140,37 +190,36 @@ mod tests {
         bytes.extend_from_slice(&[0, 2, 7, 99]); // unknown context ID
         bytes.extend_from_slice(&dgram_capsule_from_udp_payload(b"valid"));
         let mut decoder = CapsuleDeframer::default();
+        let mut payloads = Vec::new();
         for byte in bytes {
-            decoder.feed(&[byte]).unwrap();
+            read_chunk(&mut decoder, &[byte], &mut payloads).unwrap();
         }
-        assert_eq!(
-            decoder.pop_udp_payload().as_deref(),
-            Some(b"valid".as_slice())
-        );
-        assert!(decoder.pop_udp_payload().is_none());
+        assert_eq!(payloads, [b"valid"]);
         decoder.finish().unwrap();
-        assert!(CapsuleDeframer::default().feed(&[0, 0]).is_err());
-        let mut truncated = CapsuleDeframer::default();
-        truncated.feed(&[0, 3, 0, 42]).unwrap();
-        assert!(truncated.finish().is_err());
+        assert!(CapsuleDeframer::default().read(&mut &[0, 0][..]).is_err());
+        for mut truncated in [&[0, 0x40][..], &[0, 3, 0, 42], &[0x25, 2, 42]] {
+            let mut decoder = CapsuleDeframer::default();
+            assert!(decoder.read(&mut truncated).unwrap().is_none());
+            assert!(decoder.finish().is_err());
+        }
     }
 
     #[test]
     fn skips_oversized_capsules_without_buffering_the_payload() {
         let oversized = dgram_capsule_from_udp_payload(&vec![42; MAX_UDP_PAYLOAD + 8]);
         let mut decoder = CapsuleDeframer::default();
+        let mut payloads = Vec::new();
         for chunk in oversized.chunks(1024) {
-            decoder.feed(chunk).unwrap();
-            assert!(decoder.buffer.is_empty());
+            read_chunk(&mut decoder, chunk, &mut payloads).unwrap();
+            assert_eq!(decoder.partial_body.capacity(), 0);
         }
-        decoder
-            .feed(&dgram_capsule_from_udp_payload(b"next"))
-            .unwrap();
-        assert_eq!(
-            decoder.pop_udp_payload().as_deref(),
-            Some(b"next".as_slice())
-        );
-        assert!(decoder.pop_udp_payload().is_none());
+        read_chunk(
+            &mut decoder,
+            &dgram_capsule_from_udp_payload(b"next"),
+            &mut payloads,
+        )
+        .unwrap();
+        assert_eq!(payloads, [b"next"]);
         decoder.finish().unwrap();
     }
 }
