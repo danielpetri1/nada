@@ -58,6 +58,10 @@ pub struct RelayArgs {
     /// Log verbosity.
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
     pub log_level: String,
+
+    /// Write per-connection QUIC traces to the checkout's qlog/ directory.
+    #[arg(long)]
+    pub qlog: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -47,6 +47,10 @@ The relay accepts IP addresses and DNS names for both CONNECT and CONNECT-UDP.
 CONNECT-UDP uses the `/.well-known/masque/udp/{target_host}/{target_port}/` URI template.
 See `nada relay --help` for options.
 
+Run `nada relay --qlog` to save a QUIC trace per connection. The relay creates
+the gitignored `qlog/` directory in the checkout used to build it and writes
+traces there. Set `--log-level` independently to control console output.
+
 ### Reliable vs. unreliable tunnels
 
 The relay sends CONNECT-UDP replies in QUIC DATAGRAM frames when HTTP/3
