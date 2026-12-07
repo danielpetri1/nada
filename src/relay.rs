@@ -104,7 +104,6 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
 fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
     tracing::info!(
         open_quic_connections = endpoint.open_connections(),
-        quic_handshakes_started = endpoint.stats().accepted_handshakes,
         h3_connections = relay.h3_connections.load(Relaxed),
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
