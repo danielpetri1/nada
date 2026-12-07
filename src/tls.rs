@@ -18,7 +18,7 @@ use std::{
 };
 
 const QLOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/qlog");
-const SECRETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/secrets");
+const TLS_KEY_LOG_PATH: &str = "secrets/tls-relay.key";
 const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768";
 
 pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
@@ -36,13 +36,21 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         .with_single_cert(certs, key)?;
     tls.alpn_protocols.push(b"h3".to_vec());
     if args.log_keys {
-        let key_log = TlsKeyLog::open(Path::new(SECRETS_DIR)).map_err(|error| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(TLS_KEY_LOG_PATH);
+        let key_log = TlsKeyLog::open(&path).map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("could not set up TLS key logging in {SECRETS_DIR}: {error}"),
+                format!(
+                    "could not set up TLS key logging at {}: {error}",
+                    path.display()
+                ),
             )
         })?;
         tls.key_log = Arc::new(key_log);
+        tracing::warn!(
+            path = TLS_KEY_LOG_PATH,
+            "TLS key logging is enabled. Secrets in this file can decrypt captured relay traffic."
+        );
     }
 
     let mut transport = TransportConfig::default();
@@ -73,21 +81,18 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
 struct TlsKeyLog(Mutex<File>);
 
 impl TlsKeyLog {
-    fn open(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join("tls-relay.key");
+    fn open(path: &Path) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let file = options.open(&path)?;
+        let file = options.open(path)?;
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
 
-        eprintln!(
-            "WARNING: TLS key logging is enabled. Secrets written to {} can decrypt captured relay traffic.",
-            path.display()
-        );
         Ok(Self(Mutex::new(file)))
     }
 }
