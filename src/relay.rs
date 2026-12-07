@@ -46,7 +46,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 struct RelayState {
     args: RelayArgs,
-    http3_connections: AtomicU64,
+    h3_connections: AtomicU64,
     tcp_tunnels: AtomicU64,
     udp_tunnels: AtomicU64,
 }
@@ -57,13 +57,15 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
 
     let relay = Arc::new(RelayState {
         args,
-        http3_connections: AtomicU64::default(),
+        h3_connections: AtomicU64::default(),
         tcp_tunnels: AtomicU64::default(),
         udp_tunnels: AtomicU64::default(),
     });
-    let started = time::Instant::now();
-    log_heartbeat(&endpoint, &relay, 0);
-    let mut heartbeat = time::interval_at(started + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    log_heartbeat(&endpoint, &relay);
+    let mut heartbeat = time::interval_at(
+        time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut connections = JoinSet::new();
     let mut stopped = pin!(crate::stopped());
@@ -74,7 +76,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
                 break;
             }
             _ = heartbeat.tick() => {
-                log_heartbeat(&endpoint, &relay, started.elapsed().as_secs());
+                log_heartbeat(&endpoint, &relay);
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -99,15 +101,13 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState, uptime_secs: u64) {
+fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
     tracing::info!(
-        uptime_secs,
         open_quic_connections = endpoint.open_connections(),
         quic_handshakes_started = endpoint.stats().accepted_handshakes,
-        http3_connections = relay.http3_connections.load(Relaxed),
+        h3_connections = relay.h3_connections.load(Relaxed),
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
-        "Heartbeat"
     );
 }
 
@@ -122,7 +122,7 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
         .await?;
 
     let id = connection.stable_id();
-    relay.http3_connections.fetch_add(1, Relaxed);
+    relay.h3_connections.fetch_add(1, Relaxed);
     tracing::debug!(id, %peer, "HTTP/3 connection accepted");
     let router = DatagramRouter::new(id);
     let (settings_send, mut settings) = watch::channel(None);

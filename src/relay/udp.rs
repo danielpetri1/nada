@@ -8,7 +8,7 @@ use crate::{
     Error,
 };
 use bytes::{Buf, BytesMut};
-use h3::error::Code;
+use h3::{error::Code, quic::StreamId};
 use http::{HeaderValue, Response, StatusCode};
 use std::{
     io,
@@ -121,6 +121,7 @@ pub async fn forward(
                 from_target_datagrams(
                     &socket,
                     transport.connection,
+                    stream_id,
                     &header,
                     max_datagram_size,
                     download_stats,
@@ -203,7 +204,7 @@ async fn from_target_capsules(
                 append_datagram_capsule(&mut batch, &buffer);
                 bytes += buffer.len() as u64;
             } else {
-                stats.oversized_datagrams += 1;
+                stats.oversized_datagrams = stats.oversized_datagrams.saturating_add(1);
             }
             // Only drain packets already available. One capsule can cross the byte threshold.
             if packet == CAPSULE_BATCH_PACKETS || batch.len() >= CAPSULE_BATCH_BYTES {
@@ -234,6 +235,7 @@ async fn from_target_capsules(
 async fn from_target_datagrams(
     socket: &UdpSocket,
     connection: &noq::Connection,
+    stream_id: StreamId,
     header: &DatagramHeader,
     mut max_size: Option<usize>,
     stats: &mut DownloadStats,
@@ -241,29 +243,39 @@ async fn from_target_datagrams(
     let mut buffer = Vec::with_capacity(UDP_READ_SIZE);
     loop {
         buffer.clear();
-        let count = socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
-        if count > dgrams::MAX_UDP_PAYLOAD {
-            stats.oversized_datagrams += 1;
-            continue;
-        }
+        let udp_payload_bytes = socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
+        let size = udp_payload_bytes + header.len();
 
         // Most packets fit the last known limit. Check again before dropping one in case it grew.
-        let size = count + header.len();
-        if max_size.is_some_and(|max| size > max) {
+        if udp_payload_bytes > dgrams::MAX_UDP_PAYLOAD || max_size.is_some_and(|max| size > max) {
             max_size = connection.max_datagram_size();
-            if max_size.is_some_and(|max| size > max) {
-                stats.oversized_datagrams += 1;
-                continue;
+        }
+        if udp_payload_bytes <= dgrams::MAX_UDP_PAYLOAD && max_size.is_none_or(|max| size <= max) {
+            match connection.send_datagram(header.encode(&buffer)) {
+                Ok(()) => {
+                    stats.bytes += udp_payload_bytes as u64;
+                    continue;
+                }
+                Err(noq::SendDatagramError::TooLarge) => {
+                    // Noq can reject a send if the live limit fell since the last check.
+                    max_size = connection.max_datagram_size();
+                }
+                Err(error) => return Err(connect_error(error)),
             }
         }
-        match connection.send_datagram(header.encode(&buffer)) {
-            Ok(()) => stats.bytes += count as u64,
-            Err(noq::SendDatagramError::TooLarge) => {
-                // Noq checks the live limit before enqueueing, including when the path MTU drops.
-                max_size = connection.max_datagram_size();
-                stats.oversized_datagrams += 1;
-            }
-            Err(error) => return Err(connect_error(error)),
+
+        stats.oversized_datagrams = stats.oversized_datagrams.saturating_add(1);
+        if stats.oversized_datagrams == 1 {
+            let max_udp_payload_bytes = max_size
+                .and_then(|max| max.checked_sub(header.len()))
+                .map(|max| max.min(dgrams::MAX_UDP_PAYLOAD));
+            tracing::warn!(
+                id = connection.stable_id(),
+                %stream_id,
+                udp_payload_bytes,
+                max_udp_payload_bytes,
+                "Dropping oversized CONNECT-UDP reply"
+            );
         }
     }
 }

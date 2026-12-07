@@ -49,7 +49,7 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         tls.key_log = Arc::new(key_log);
         tracing::warn!(
             path = TLS_KEY_LOG_PATH,
-            "TLS key logging is enabled. Secrets in this file can decrypt captured relay traffic."
+            "TLS key logging is enabled. Secrets can decrypt captured relay traffic."
         );
     }
 
