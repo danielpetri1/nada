@@ -46,9 +46,9 @@ Response streams are multiplexed by default.
 
 QUIC DATAGRAM frames are not affected by the prioritization mechanism.
 
-## Run
+## Deployment
 
-For initial setup, copy the environment template from the repository root.
+Copy the environment template from the repository root:
 
 ```sh
 cp env-examples.sh env.sh
@@ -61,7 +61,7 @@ Edit `env.sh` for your deployment, setting:
   to allow every destination port.
 - `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate chain and private key.
 
-Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay.
+Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay:
 
 ```bash
 source ./env.sh
