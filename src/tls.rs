@@ -19,7 +19,7 @@ use std::{
 
 const QLOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/qlog");
 const TLS_KEY_LOG_PATH: &str = "secrets/tls-relay.key";
-const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768";
+const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768:SecP256r1MLKEM768";
 
 pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
     let provider = match env::var("TLS_CURVES_LIST") {
@@ -145,10 +145,11 @@ mod tests {
     use rustls::NamedGroup;
 
     #[test]
-    fn only_the_hybrid_group_is_enabled_by_default() {
+    fn both_hybrid_groups_are_enabled_by_default() {
         let provider = crypto_provider(DEFAULT_TLS_CURVES_LIST).unwrap();
-        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(provider.kx_groups.len(), 2);
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(provider.kx_groups[1].name(), NamedGroup::secp256r1MLKEM768);
     }
 
     #[test]
