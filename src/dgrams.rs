@@ -1,11 +1,14 @@
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use h3::{error::internal_error::InternalConnectionError, quic::StreamId};
 use h3_datagram::datagram::Datagram;
 use octets::{varint_len, Octets, OctetsMut};
 use std::{
     collections::HashMap,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -64,6 +67,13 @@ struct Route {
     dropped: u64,
 }
 
+#[derive(Default)]
+pub struct DatagramDrops {
+    pub no_route: AtomicU64,
+    pub queue_full: AtomicU64,
+    pub invalid_context: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct DatagramRouter {
     connection_id: usize,
@@ -96,18 +106,30 @@ impl DatagramRouter {
     pub fn route(
         &self,
         datagrams: impl IntoIterator<Item = Bytes>,
+        drops: &DatagramDrops,
     ) -> Result<(), InternalConnectionError> {
         let mut routes = self.routes.lock().unwrap();
         for bytes in datagrams {
             let datagram = Datagram::decode(bytes)?;
-            if let Some(route) = routes.get_mut(&datagram.stream_id()) {
-                // A full tunnel queue must leave other streams runnable.
-                if matches!(
-                    route.send.try_send(datagram.into_payload()),
-                    Err(mpsc::error::TrySendError::Full(_))
-                ) {
-                    route.dropped += 1;
+            let Some(route) = routes.get_mut(&datagram.stream_id()) else {
+                drops.no_route.fetch_add(1, Relaxed);
+                continue;
+            };
+            let mut datagram = datagram.into_payload();
+            let payload_len = match decode_dgram(&datagram) {
+                Ok(Some(payload)) => payload.len(),
+                Ok(None) => continue,
+                Err(_) => {
+                    // An unreadable CONNECT-UDP Context ID only invalidates this QUIC datagram.
+                    drops.invalid_context.fetch_add(1, Relaxed);
+                    continue;
                 }
+            };
+            datagram.advance(datagram.len() - payload_len);
+            // A full tunnel queue must leave other streams runnable.
+            if let Err(mpsc::error::TrySendError::Full(_)) = route.send.try_send(datagram) {
+                route.dropped += 1;
+                drops.queue_full.fetch_add(1, Relaxed);
             }
         }
         Ok(())
@@ -121,6 +143,7 @@ pub struct DatagramFlow {
 }
 
 impl DatagramFlow {
+    /// Receive a UDP payload after the router has validated its Context ID.
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.receive.recv().await
     }
@@ -169,6 +192,7 @@ mod tests {
     #[test]
     fn full_tunnel_queues_leave_other_datagram_routes_runnable() {
         let router = DatagramRouter::new(0);
+        let drops = DatagramDrops::default();
         let first = StreamId::try_from(0).unwrap();
         let second = StreamId::try_from(4).unwrap();
         let tunnel = router.register(first);
@@ -176,19 +200,63 @@ mod tests {
         let traffic = DatagramHeader::new(first).encode(b"traffic");
         let other_packet = DatagramHeader::new(second).encode(b"other");
         router
-            .route(std::iter::repeat_n(traffic, RECEIVE_QUEUE + 1).chain([other_packet]))
+            .route(
+                std::iter::repeat_n(traffic, RECEIVE_QUEUE + 1).chain([other_packet]),
+                &drops,
+            )
             .unwrap();
         assert_eq!(tunnel.receive.len(), RECEIVE_QUEUE);
         assert_eq!(router.routes.lock().unwrap()[&first].dropped, 1);
-        assert_eq!(other.receive.try_recv().unwrap().as_ref(), b"\0other");
+        assert_eq!(drops.queue_full.load(Relaxed), 1);
+        assert_eq!(other.receive.try_recv().unwrap().as_ref(), b"other");
         drop(tunnel);
         assert!(!router.routes.lock().unwrap().contains_key(&first));
     }
 
     #[test]
+    fn counts_datagrams_without_a_live_route() {
+        let router = DatagramRouter::new(0);
+        let drops = DatagramDrops::default();
+        let stream = StreamId::try_from(0).unwrap();
+        let packet = DatagramHeader::new(stream).encode(b"udp");
+        router.route([packet.clone()], &drops).unwrap();
+        assert_eq!(drops.no_route.load(Relaxed), 1);
+
+        let mut tunnel = router.register(stream);
+        assert!(tunnel.receive.is_empty());
+        router.route([packet.clone()], &drops).unwrap();
+        assert_eq!(tunnel.receive.try_recv().unwrap().as_ref(), b"udp");
+
+        drop(tunnel);
+        router.route([packet], &drops).unwrap();
+        assert_eq!(drops.no_route.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn drops_invalid_contexts_and_delivers_following_datagrams() {
+        let router = DatagramRouter::new(0);
+        let drops = DatagramDrops::default();
+        let mut tunnel = router.register(StreamId::try_from(0).unwrap());
+        let datagrams = [
+            Bytes::from_static(b"\0"),          // Missing Context ID.
+            Bytes::from_static(b"\0\x40"),      // Truncated Context ID.
+            Bytes::from_static(b"\0\x01data"),  // Unknown Context ID.
+            Bytes::from_static(b"\0\0"),        // Empty UDP payload.
+            Bytes::from_static(b"\0\x40\0udp"), // Two-byte Context ID zero.
+        ];
+        router.route(datagrams, &drops).unwrap();
+        assert_eq!(drops.invalid_context.load(Relaxed), 2);
+        assert_eq!(tunnel.receive.len(), 2);
+        assert!(tunnel.receive.try_recv().unwrap().is_empty());
+        assert_eq!(tunnel.receive.try_recv().unwrap().as_ref(), b"udp");
+    }
+
+    #[test]
     fn rejects_invalid_http_datagram_stream_ids() {
         let router = DatagramRouter::new(0);
-        assert!(router.route([Bytes::new()]).is_err());
-        assert!(router.route([Bytes::from_static(&[0xff; 8])]).is_err());
+        let drops = DatagramDrops::default();
+        for bytes in [&[][..], &[0x40], &[0xff; 8]] {
+            assert!(router.route([Bytes::from_static(bytes)], &drops).is_err());
+        }
     }
 }

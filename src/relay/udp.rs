@@ -186,10 +186,8 @@ async fn from_client(
                     data.advance(len);
                 }
             }
-            Some(datagram) = flow.recv() => {
-                if let Some(payload) = dgrams::decode_dgram(&datagram).map_err(message_error)? {
-                    *bytes += send_to_target(socket, payload).await.map_err(connect_error)? as u64;
-                }
+            Some(payload) = flow.recv() => {
+                *bytes += send_to_target(socket, &payload).await.map_err(connect_error)? as u64;
             }
         }
     }

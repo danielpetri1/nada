@@ -4,7 +4,7 @@ mod udp;
 use crate::{
     args::{ConnectPorts, RelayArgs},
     destination::{masque_target, tcp_target, usable_address, Destination},
-    dgrams::DatagramRouter,
+    dgrams::{DatagramDrops, DatagramRouter},
     h3_noq::{self, RequestControl},
     prios::Priority,
     tls, Error,
@@ -49,6 +49,7 @@ struct RelayState {
     h3_connections: AtomicU64,
     tcp_tunnels: AtomicU64,
     udp_tunnels: AtomicU64,
+    datagram_drops: DatagramDrops,
 }
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
@@ -60,6 +61,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
         h3_connections: AtomicU64::default(),
         tcp_tunnels: AtomicU64::default(),
         udp_tunnels: AtomicU64::default(),
+        datagram_drops: DatagramDrops::default(),
     });
     log_heartbeat(&endpoint, &relay);
     let mut heartbeat = time::interval_at(
@@ -98,6 +100,8 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
 
     endpoint.close(h3_code(Code::H3_NO_ERROR), b"Relay shutting down");
     endpoint.wait_idle().await;
+    connections.shutdown().await;
+    log_heartbeat(&endpoint, &relay);
     Ok(())
 }
 
@@ -107,6 +111,9 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
         h3_connections = relay.h3_connections.load(Relaxed),
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
+        datagram_drops_no_route = relay.datagram_drops.no_route.load(Relaxed),
+        datagram_drops_queue_full = relay.datagram_drops.queue_full.load(Relaxed),
+        datagram_drops_invalid_context = relay.datagram_drops.invalid_context.load(Relaxed),
     );
 }
 
@@ -153,7 +160,10 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
             }
             received = connection.read_many_datagrams(&mut datagrams), if peer_datagrams == Some(true) => {
                 let count = received?;
-                if let Err(error) = router.route(datagrams[..count].iter_mut().map(std::mem::take)) {
+                if let Err(error) = router.route(
+                    datagrams[..count].iter_mut().map(std::mem::take),
+                    &relay.datagram_drops,
+                ) {
                     connection.close(h3_code(Code::H3_DATAGRAM_ERROR), b"Invalid HTTP Datagram");
                     return Err(h3::error::internal_error::ErrorOrigin::from(error).into());
                 }
