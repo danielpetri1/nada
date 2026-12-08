@@ -11,13 +11,40 @@ Nada is a MASQUE relay that securely tunnels TCP and UDP over HTTP/3.
 
 Nada is based on:
 
+- [HTTP/3 CONNECT](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4) (RFC 9114)
 - [CONNECT-UDP](https://datatracker.ietf.org/doc/rfc9298/) (RFC 9298)
-- [CONNECT](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4) (RFC 9114)
-- [HTTP/3 prioritization](https://datatracker.ietf.org/doc/rfc9218/) (RFC 9218)
-- [HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html#section-3) (RFC 9220)
+    - [HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html#section-3) (RFC 9220)
 - [HTTP Datagrams and the Capsule Protocol](https://datatracker.ietf.org/doc/rfc9297/) (RFC 9297)
+- [HTTP/3 stream prioritization](https://datatracker.ietf.org/doc/rfc9218/) (RFC 9218)
+- [Multipath QUIC](https://www.rfc-editor.org/info/rfc10069/) (RFC 10069)
 
 Please cite [CITATION.cff](CITATION.cff) if you use Nada in your research.
+
+## Features
+### Post-quantum encryption
+
+The relay supports `X25519MLKEM768` and `SecP256r1MLKEM768` for hybrid post-quantum
+TLS 1.3 key agreement by default. Both combine ECDHE with
+[ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+
+
+### Cyberresilience
+
+MPQUIC clients can establish redundant paths to the Nada relay.
+Should the primary path fail, MASQUE Nada continues forwarding traffic over backup paths.
+
+### Reliable and unreliable transmission
+
+The relay sends CONNECT-UDP replies in
+QUIC DATAGRAM frames when negotiated and falls back to DATAGRAM capsules if needed.
+`--substrate reliable` retrofits QUIC's loss recovery mechanism.
+
+### Tunnel prioritization
+
+The relay applies urgency and incrementality values from the request's HTTP `Priority` field.
+Response streams are multiplexed by default. 
+
+QUIC DATAGRAM frames are not affected by the prioritization mechanism.
 
 ## Run
 
@@ -31,7 +58,7 @@ Edit `env.sh` for your deployment, setting:
 
 - `RELAY_PORT` to the listen port and `RELAY_ADDRESS` to the full bind address, such as `[::1]:${RELAY_PORT}`.
 - `RELAY_CONNECT_PORTS` to the allowed destination ports. Defaults are `53,80,443`. Set `RELAY_CONNECT_PORTS=""`
-to allow every destination port.
+  to allow every destination port.
 - `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate chain and private key.
 
 Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay.
@@ -43,30 +70,6 @@ nada relay
 
 See `nada relay --help` for options.
 
-### Reliable vs. unreliable tunnels
-
-The relay sends CONNECT-UDP replies in
-QUIC DATAGRAM frames when negotiated and falls back to DATAGRAM capsules by default.
-`--substrate reliable` always sends capsules. `--substrate unreliable`
-requires datagram support to open a tunnel.
-
-CONNECT always uses reliable HTTP/3 DATA.
-
-### Hybrid post-quantum TLS key exchange
-
-By default, the relay supports `X25519MLKEM768` and `SecP256r1MLKEM768` for
-TLS 1.3 key agreement. Both combine ECDHE with
-[ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
-Set `TLS_CURVES_LIST` in `env.sh` to replace the default with a colon-separated
-list of groups, such as `X25519:P-256:P-384`.
-
-### Tunnel prioritization
-
-The relay applies urgency and incrementality values from the request's HTTP `Priority` field.
-Response streams are multiplexed by default. 
-
-QUIC DATAGRAM frames are not affected by the prioritization mechanism.
-
-## Experimental features
+### Experimental features
 
 Cooperative MASQUE extensions are available [here](https://github.com/danielpetri1/quiche/tree/nada).
