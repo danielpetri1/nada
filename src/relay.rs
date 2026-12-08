@@ -53,7 +53,7 @@ struct RelayState {
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
-    tracing::info!(address = %endpoint.local_addr()?, force_reliable = args.reliable, "HTTP/3 relay listening");
+    tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, "HTTP/3 relay listening");
 
     let relay = Arc::new(RelayState {
         args,
@@ -229,7 +229,7 @@ async fn serve_request(
                         connection: &connection,
                         settings,
                         flow,
-                        force_reliable: relay.args.reliable,
+                        substrate: relay.args.substrate,
                         established_tunnels: &relay.udp_tunnels,
                     }).await
                 }

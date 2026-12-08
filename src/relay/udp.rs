@@ -3,6 +3,7 @@ use super::{
     RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
+    args::Substrate,
     capsules::{append_datagram_capsule, CapsuleDeframer},
     dgrams::{self, DatagramFlow, DatagramHeader},
     Error,
@@ -30,7 +31,7 @@ pub struct Transport<'a> {
     pub connection: &'a noq::Connection,
     pub settings: watch::Receiver<Option<bool>>,
     pub flow: DatagramFlow,
-    pub force_reliable: bool,
+    pub substrate: Substrate,
     pub established_tunnels: &'a AtomicU64,
 }
 
@@ -48,15 +49,12 @@ pub async fn forward(
         .connection
         .max_datagram_size()
         .is_some_and(|size| size >= header.len());
-    let mode = async {
-        Ok(use_capsules(
-            transport.force_reliable,
-            quic_datagrams_available,
-            &mut transport.settings,
-            connect_timeout,
-        )
-        .await)
-    };
+    let mode = use_capsules(
+        transport.substrate,
+        quic_datagrams_available,
+        &mut transport.settings,
+        connect_timeout,
+    );
     let (send_capsules, socket) = match tokio::try_join!(
         mode,
         connect_target(&destination, connect_timeout)
@@ -64,19 +62,24 @@ pub async fn forward(
         Ok(setup) => setup,
         Err(error) => {
             let (status, proxy_status, error): (_, _, Error) = match error {
-                TargetError::Dns(error) => (
+                SetupError::DatagramsRequired => (
+                    StatusCode::FORBIDDEN,
+                    None,
+                    "the selected substrate requires QUIC and HTTP/3 datagram support".into(),
+                ),
+                SetupError::Dns(error) => (
                     StatusCode::BAD_GATEWAY,
                     Some("nada; error=dns_error"),
                     error.into(),
                 ),
-                TargetError::DnsTimeout(error) => (
+                SetupError::DnsTimeout(error) => (
                     StatusCode::GATEWAY_TIMEOUT,
                     Some("nada; error=dns_timeout"),
                     error.into(),
                 ),
-                TargetError::Socket(error) => (StatusCode::BAD_GATEWAY, None, error.into()),
+                SetupError::Socket(error) => (StatusCode::BAD_GATEWAY, None, error.into()),
             };
-            tracing::debug!(id, %stream_id, target = ?destination, %error, "Could not open UDP target");
+            tracing::debug!(id, %stream_id, target = ?destination, %error, "Could not establish UDP tunnel");
             return reply(send, receive, status, proxy_status)
                 .await
                 .map_err(stream_error);
@@ -138,20 +141,25 @@ pub async fn forward(
 }
 
 async fn use_capsules(
-    force_reliable: bool,
+    substrate: Substrate,
     quic_datagrams_available: bool,
     settings: &mut watch::Receiver<Option<bool>>,
     connect_timeout: Duration,
-) -> bool {
-    if force_reliable || !quic_datagrams_available {
-        return true;
+) -> Result<bool, SetupError> {
+    if substrate == Substrate::Reliable {
+        return Ok(true);
     }
 
     // A request can arrive before the peer's SETTINGS on its separate control stream.
-    !matches!(
-        timeout(connect_timeout, settings.wait_for(Option::is_some)).await,
-        Ok(Ok(setting)) if *setting == Some(true)
-    )
+    let use_datagrams = quic_datagrams_available
+        && matches!(
+            timeout(connect_timeout, settings.wait_for(Option::is_some)).await,
+            Ok(Ok(setting)) if *setting == Some(true)
+        );
+    if !use_datagrams && substrate == Substrate::Unreliable {
+        return Err(SetupError::DatagramsRequired);
+    }
+    Ok(!use_datagrams)
 }
 
 async fn from_client(
@@ -284,7 +292,9 @@ fn message_error(error: io::Error) -> (Code, Error) {
     (Code::H3_MESSAGE_ERROR, error.into())
 }
 
-enum TargetError {
+#[derive(Debug)]
+enum SetupError {
+    DatagramsRequired,
     Dns(io::Error),
     DnsTimeout(Elapsed),
     Socket(io::Error),
@@ -293,18 +303,18 @@ enum TargetError {
 async fn connect_target(
     destination: &Destination,
     connect_timeout: Duration,
-) -> Result<UdpSocket, TargetError> {
+) -> Result<UdpSocket, SetupError> {
     let (first, remaining) = match destination {
         Destination::Address(address) => {
             return open_target_socket(*address)
                 .await
-                .map_err(TargetError::Socket);
+                .map_err(SetupError::Socket);
         }
         Destination::Hostname { host, port } => {
             timeout(connect_timeout, resolve_hostname(host, *port))
                 .await
-                .map_err(TargetError::DnsTimeout)?
-                .map_err(TargetError::Dns)?
+                .map_err(SetupError::DnsTimeout)?
+                .map_err(SetupError::Dns)?
         }
     };
     let mut result = open_target_socket(first).await;
@@ -314,7 +324,7 @@ async fn connect_target(
         }
         result = open_target_socket(address).await;
     }
-    result.map_err(TargetError::Socket)
+    result.map_err(SetupError::Socket)
 }
 
 async fn open_target_socket(target: SocketAddr) -> io::Result<UdpSocket> {
@@ -380,17 +390,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn selects_capsules_for_the_override_or_missing_datagram_support() {
-        for (force, quic, http, expected) in [
-            (false, true, Some(true), false),
-            (false, true, Some(false), true),
-            (false, false, Some(true), true),
-            (false, true, None, true),
-            (true, true, Some(true), true),
+    async fn selects_the_reply_transport_for_each_substrate() {
+        for (substrate, quic, http, expected) in [
+            (Substrate::Auto, true, Some(true), Some(false)),
+            (Substrate::Auto, true, Some(false), Some(true)),
+            (Substrate::Auto, false, Some(true), Some(true)),
+            (Substrate::Auto, true, None, Some(true)),
+            (Substrate::Reliable, true, Some(true), Some(true)),
+            (Substrate::Unreliable, true, Some(true), Some(false)),
+            (Substrate::Unreliable, true, Some(false), None),
+            (Substrate::Unreliable, false, Some(true), None),
+            (Substrate::Unreliable, true, None, None),
         ] {
             let (_send, mut settings) = watch::channel(http);
             assert_eq!(
-                use_capsules(force, quic, &mut settings, Duration::ZERO).await,
+                use_capsules(substrate, quic, &mut settings, Duration::ZERO)
+                    .await
+                    .ok(),
                 expected
             );
         }
@@ -399,13 +415,13 @@ mod tests {
     #[tokio::test]
     async fn waits_for_peer_datagram_settings_before_selecting_a_mode() {
         let (send, mut settings) = watch::channel(None);
-        let mode = use_capsules(false, true, &mut settings, Duration::from_secs(5));
+        let mode = use_capsules(Substrate::Auto, true, &mut settings, Duration::from_secs(5));
         let peer_settings = async {
             tokio::task::yield_now().await;
             send.send(Some(true)).unwrap();
         };
 
         let (capsules, ()) = tokio::join!(mode, peer_settings);
-        assert!(!capsules);
+        assert!(!capsules.unwrap());
     }
 }

@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
@@ -38,9 +38,9 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
 
-    /// Force CONNECT-UDP replies to use reliable DATAGRAM capsules.
-    #[arg(long)]
-    pub reliable: bool,
+    /// Transport for CONNECT-UDP replies.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub substrate: Substrate,
 
     /// Timeout in seconds for peer settings, destination DNS, or establishing a TCP connection.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
@@ -66,6 +66,16 @@ pub struct RelayArgs {
     /// Write per-connection QUIC traces to the checkout's qlog/ directory.
     #[arg(long)]
     pub qlog: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Substrate {
+    /// Prefer QUIC DATAGRAM frames when negotiated, falling back to capsules.
+    Auto,
+    /// Send DATAGRAM capsules over the request stream.
+    Reliable,
+    /// Require QUIC DATAGRAM support to establish a UDP tunnel.
+    Unreliable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,9 +142,26 @@ mod tests {
     }
 
     #[test]
-    fn reliable_is_an_explicit_relay_override() {
-        assert!(!parse_relay(&[]).unwrap().reliable);
-        assert!(parse_relay(&["--reliable"]).unwrap().reliable);
+    fn relay_substrate_defaults_to_auto_and_accepts_explicit_modes() {
+        assert_eq!(parse_relay(&[]).unwrap().substrate, Substrate::Auto);
+        for (value, substrate) in [
+            ("auto", Substrate::Auto),
+            ("reliable", Substrate::Reliable),
+            ("unreliable", Substrate::Unreliable),
+        ] {
+            assert_eq!(
+                parse_relay(&["--substrate", value]).unwrap().substrate,
+                substrate
+            );
+        }
+    }
+
+    #[test]
+    fn relay_rejects_the_removed_reliable_flag() {
+        assert_eq!(
+            parse_relay(&["--reliable"]).unwrap_err().kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
     }
 
     #[test]

@@ -45,9 +45,10 @@ See `nada relay --help` for options.
 
 ### Reliable vs. unreliable tunnels
 
-The relay sends CONNECT-UDP replies in QUIC DATAGRAM frames when HTTP/3
-Datagrams are negotiated and available. Otherwise, it sends reliable DATAGRAM
-capsules over the request stream.
+The relay sends CONNECT-UDP replies in
+QUIC DATAGRAM frames when negotiated and falls back to DATAGRAM capsules by default.
+`--substrate reliable` always sends capsules. `--substrate unreliable`
+requires datagram support to open a tunnel.
 
 CONNECT always uses reliable HTTP/3 DATA.
 
