@@ -55,12 +55,20 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
 
     let mut transport = TransportConfig::default();
     transport
+        .min_mtu(args.min_udp_payload)
         .max_idle_timeout(Some(Duration::from_secs(120).try_into()?))
         .max_concurrent_bidi_streams(VarInt::from_u32(1000))
         .receive_window(VarInt::from_u32(8 * 1024 * 1024))
         .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
         .datagram_receive_buffer_size(Some(1024 * 1024))
         .datagram_send_buffer_size(1024 * 1024);
+
+    if args.multipath {
+        transport
+            .max_concurrent_multipath_paths(2)
+            .default_path_keep_alive_interval(Some(Duration::from_secs(1)))
+            .default_path_max_idle_timeout(Some(Duration::from_secs(3)));
+    }
 
     if args.qlog {
         fs::create_dir_all(QLOG_DIR).map_err(|error| {

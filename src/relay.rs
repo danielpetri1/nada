@@ -10,6 +10,7 @@ use crate::{
     tls, Error,
 };
 use bytes::Bytes;
+use futures_util::StreamExt;
 use h3::{
     error::{Code, StreamError},
     ext::Protocol,
@@ -20,7 +21,7 @@ use h3::{
     ConnectionState,
 };
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
-use noq::{Endpoint, VarInt};
+use noq::{Endpoint, PathEvent, PathId, PathStatus, VarInt};
 use std::{
     borrow::Cow,
     future::{pending, poll_fn},
@@ -54,7 +55,7 @@ struct RelayState {
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
-    tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, "HTTP/3 relay listening");
+    tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
 
     let relay = Arc::new(RelayState {
         args,
@@ -120,6 +121,8 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
 async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> Result<(), Error> {
     let peer = incoming.remote_address();
     let connection = incoming.await?;
+    let mut path_events = connection.path_events();
+    let multipath = connection.is_multipath_enabled();
     let mut http = server::builder()
         .enable_extended_connect(true)
         .enable_datagram(true)
@@ -129,7 +132,7 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
 
     let id = connection.stable_id();
     relay.h3_connections.fetch_add(1, Relaxed);
-    tracing::debug!(id, %peer, "HTTP/3 connection accepted");
+    tracing::debug!(id, %peer, multipath, "HTTP/3 connection accepted");
     let router = DatagramRouter::new(id);
     let (settings_send, mut settings) = watch::channel(None);
     let mut peer_datagrams = None;
@@ -137,6 +140,24 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
+            Some(event) = path_events.next(), if multipath => {
+                match event {
+                    // noq schedules by local status, independently of the peer's status.
+                    Ok(PathEvent::Established { id: path_id, .. }) if path_id != PathId::ZERO => {
+                        if let Some(path) = connection.path(path_id) {
+                            match path.set_status(PathStatus::Backup) {
+                                Ok(_) => tracing::debug!(id, %path_id, "QUIC backup path established"),
+                                Err(error) => tracing::debug!(id, %path_id, %error, "Could not set QUIC backup status"),
+                            }
+                        }
+                    }
+                    Ok(PathEvent::Abandoned { id: path_id, reason, .. }) => {
+                        tracing::debug!(id, %path_id, ?reason, "QUIC path abandoned");
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(id, %error, "Missed QUIC path events"),
+                }
+            }
             accepted = accept_request(&mut http, &settings_send) => {
                 let Some((resolver, control)) = accepted? else {
                     http.shutdown(0).await?;
