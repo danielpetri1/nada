@@ -1,3 +1,7 @@
+mod datagram;
+mod device;
+mod ip;
+mod packet;
 mod tcp;
 mod udp;
 
@@ -50,10 +54,12 @@ struct RelayState {
     h3_connections: AtomicU64,
     tcp_tunnels: AtomicU64,
     udp_tunnels: AtomicU64,
+    ip_tunnels: AtomicU64,
     datagram_drops: DatagramDrops,
 }
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
+    args.validate_interfaces()?;
     let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
     tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
 
@@ -62,6 +68,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
         h3_connections: AtomicU64::default(),
         tcp_tunnels: AtomicU64::default(),
         udp_tunnels: AtomicU64::default(),
+        ip_tunnels: AtomicU64::default(),
         datagram_drops: DatagramDrops::default(),
     });
     log_heartbeat(&endpoint, &relay);
@@ -112,6 +119,7 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
         h3_connections = relay.h3_connections.load(Relaxed),
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
+        ip_tunnels = relay.ip_tunnels.load(Relaxed),
         datagram_drops_no_route = relay.datagram_drops.no_route.load(Relaxed),
         datagram_drops_queue_full = relay.datagram_drops.queue_full.load(Relaxed),
         datagram_drops_invalid_context = relay.datagram_drops.invalid_context.load(Relaxed),
@@ -248,6 +256,14 @@ async fn serve_request(
     };
     let connect_timeout = Duration::from_secs(relay.args.connect_timeout);
 
+    let transport = |established_tunnels| datagram::Transport {
+        connection: &connection,
+        settings,
+        flow: router.register(stream_id),
+        substrate: relay.args.substrate,
+        established_tunnels,
+    };
+
     let result = tokio::select! {
         result = async {
             match destination {
@@ -255,14 +271,10 @@ async fn serve_request(
                     tcp::forward(destination, connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
                 }
                 RequestTarget::Udp(destination) => {
-                    let flow = router.register(stream_id);
-                    udp::forward(destination, connect_timeout, &mut send, &mut receive, udp::Transport {
-                        connection: &connection,
-                        settings,
-                        flow,
-                        substrate: relay.args.substrate,
-                        established_tunnels: &relay.udp_tunnels,
-                    }).await
+                    udp::forward(destination, connect_timeout, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
+                }
+                RequestTarget::Ip => {
+                    packet::forward(&relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
                 }
             }
         } => result,
@@ -377,6 +389,7 @@ fn h3_code(code: Code) -> VarInt {
 enum RequestTarget {
     Tcp(Destination),
     Udp(Destination),
+    Ip,
 }
 
 fn request_target(
@@ -397,35 +410,54 @@ fn request_target(
             .authority()
             .and_then(|authority| tcp_target(authority.as_str()))
             .map(RequestTarget::Tcp),
-        Some(&Protocol::CONNECT_UDP)
-            if uri.scheme_str() == Some("https")
-                && uri.authority().is_some()
-                && uri.query().is_none() =>
-        {
-            let headers = request.headers();
-            if [
-                header::CONTENT_LENGTH,
-                header::CONTENT_TYPE,
-                header::TRANSFER_ENCODING,
-            ]
-            .iter()
-            .any(|name| headers.contains_key(name))
+        Some(&protocol @ (Protocol::CONNECT_UDP | Protocol::CONNECT_IP)) => {
+            if uri.scheme_str() != Some("https")
+                || uri.authority().is_none()
+                || uri.query().is_some()
+                || [
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_TYPE,
+                    header::TRANSFER_ENCODING,
+                ]
+                .iter()
+                .any(|name| request.headers().contains_key(name))
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            masque_target(uri.path()).map(RequestTarget::Udp)
+            match protocol {
+                Protocol::CONNECT_UDP => masque_target(uri.path()).map(RequestTarget::Udp),
+                Protocol::CONNECT_IP if ip_path(uri.path()) => Some(RequestTarget::Ip),
+                _ => None,
+            }
         }
-        None | Some(&Protocol::CONNECT_UDP) => None,
+        None => None,
         Some(_) => return Err(StatusCode::METHOD_NOT_ALLOWED),
     }
     .ok_or(StatusCode::BAD_REQUEST)?;
-    let destination = match &target {
-        RequestTarget::Tcp(destination) | RequestTarget::Udp(destination) => destination,
-    };
-    if !ports.iter().any(|rule| rule.allows(destination.port())) {
-        return Err(StatusCode::FORBIDDEN);
+    if let RequestTarget::Tcp(destination) | RequestTarget::Udp(destination) = &target {
+        if !ports.iter().any(|rule| rule.allows(destination.port())) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
     Ok(target)
+}
+
+fn ip_path(path: &str) -> bool {
+    match path.strip_prefix("/.well-known/masque/ip") {
+        Some("" | "/") => true, // Full-tunnel URI used by the paper's client.
+        Some(suffix) => {
+            let wildcard = |s: &str| s == "*" || s.eq_ignore_ascii_case("%2A");
+            let Some((target, protocol)) = suffix
+                .strip_prefix('/')
+                .and_then(|s| s.strip_suffix('/'))
+                .and_then(|s| s.split_once('/'))
+            else {
+                return false;
+            };
+            wildcard(target) && wildcard(protocol)
+        }
+        None => false,
+    }
 }
 
 async fn resolve_hostname(
@@ -473,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn extended_connect_routes_only_connect_udp() {
+    fn extended_connect_matches_the_protocol_and_path() {
         let allowed = [ConnectPorts::All];
         let uri = "https://relay.example/.well-known/masque/udp/192.0.2.1/53/";
         let udp = request(uri, Some(Protocol::CONNECT_UDP));
@@ -489,8 +521,24 @@ mod tests {
         );
         assert_eq!(
             request_target(&request(uri, Some(Protocol::CONNECT_IP)), &allowed),
-            Err(StatusCode::METHOD_NOT_ALLOWED)
+            Err(StatusCode::BAD_REQUEST)
         );
+    }
+
+    #[test]
+    fn connect_ip_accepts_full_tunnel_paths() {
+        for path in ["ip", "ip/*/*/", "ip/%2A/%2a/"] {
+            let uri = format!("https://relay.example/.well-known/masque/{path}");
+            let req = request(&uri, Some(Protocol::CONNECT_IP));
+            assert_eq!(request_target(&req, &[]), Ok(RequestTarget::Ip));
+        }
+        for path in ["ip/192.0.2.1/*/", "ip/*/17/", "ipx", "ip/*/*/?id=1"] {
+            let uri = format!("https://relay.example/.well-known/masque/{path}");
+            assert_eq!(
+                request_target(&request(&uri, Some(Protocol::CONNECT_IP)), &[]),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
     }
 
     #[test]

@@ -1,39 +1,25 @@
+use super::datagram::{DatagramSender, Transport};
 use super::{
     connect_error, reply, resolve_hostname, stream_error, Destination, DownloadStats, RequestRecv,
     RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
-    args::Substrate,
     capsules::{append_datagram_capsule, CapsuleDeframer},
     dgrams::{self, DatagramFlow, DatagramHeader},
     Error,
 };
 use bytes::{Buf, BytesMut};
-use h3::{error::Code, quic::StreamId};
-use http::{HeaderValue, Response, StatusCode};
-use std::{
-    io,
-    net::SocketAddr,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Duration,
-};
+use h3::error::Code;
+use http::StatusCode;
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     net::UdpSocket,
-    sync::watch,
     time::{error::Elapsed, timeout},
 };
 
 const UDP_READ_SIZE: usize = 65_536;
 const CAPSULE_BATCH_BYTES: usize = 32 * 1024;
 const CAPSULE_BATCH_PACKETS: usize = 32;
-
-pub struct Transport<'a> {
-    pub connection: &'a noq::Connection,
-    pub settings: watch::Receiver<Option<bool>>,
-    pub flow: DatagramFlow,
-    pub substrate: Substrate,
-    pub established_tunnels: &'a AtomicU64,
-}
 
 pub async fn forward(
     destination: Destination,
@@ -45,16 +31,12 @@ pub async fn forward(
     let id = transport.connection.stable_id();
     let stream_id = send.send_id();
     let header = DatagramHeader::new(stream_id);
-    let quic_datagrams_available = transport
-        .connection
-        .max_datagram_size()
-        .is_some_and(|size| size >= header.len());
-    let mode = use_capsules(
-        transport.substrate,
-        quic_datagrams_available,
-        &mut transport.settings,
-        connect_timeout,
-    );
+    let mode = async {
+        transport
+            .use_capsules(header.len(), connect_timeout)
+            .await
+            .map_err(|_| SetupError::DatagramsRequired)
+    };
     let (send_capsules, socket) = match tokio::try_join!(
         mode,
         connect_target(&destination, connect_timeout)
@@ -87,12 +69,7 @@ pub async fn forward(
     };
 
     let target = socket.peer_addr().map_err(connect_error)?;
-    let mut response = Response::new(());
-    response
-        .headers_mut()
-        .insert("capsule-protocol", HeaderValue::from_static("?1"));
-    send.send_response(response).await.map_err(stream_error)?;
-    transport.established_tunnels.fetch_add(1, Relaxed);
+    transport.accept(send).await?;
     let max_datagram_size = transport.connection.max_datagram_size();
     let max_udp_payload = max_datagram_size.and_then(|size| size.checked_sub(header.len()));
     tracing::debug!(
@@ -124,9 +101,12 @@ pub async fn forward(
                 from_target_datagrams(
                     &socket,
                     transport.connection,
-                    stream_id,
-                    &header,
-                    max_datagram_size,
+                    DatagramSender::new(
+                        header,
+                        stream_id,
+                        max_datagram_size,
+                        dgrams::MAX_UDP_PAYLOAD,
+                    ),
                     download_stats,
                 )
                 .await
@@ -138,28 +118,6 @@ pub async fn forward(
         }
     }
     send.finish().await.map_err(stream_error)
-}
-
-async fn use_capsules(
-    substrate: Substrate,
-    quic_datagrams_available: bool,
-    settings: &mut watch::Receiver<Option<bool>>,
-    connect_timeout: Duration,
-) -> Result<bool, SetupError> {
-    if substrate == Substrate::Reliable {
-        return Ok(true);
-    }
-
-    // A request can arrive before the peer's SETTINGS on its separate control stream.
-    let use_datagrams = quic_datagrams_available
-        && matches!(
-            timeout(connect_timeout, settings.wait_for(Option::is_some)).await,
-            Ok(Ok(setting)) if *setting == Some(true)
-        );
-    if !use_datagrams && substrate == Substrate::Unreliable {
-        return Err(SetupError::DatagramsRequired);
-    }
-    Ok(!use_datagrams)
 }
 
 async fn from_client(
@@ -241,48 +199,14 @@ async fn from_target_capsules(
 async fn from_target_datagrams(
     socket: &UdpSocket,
     connection: &noq::Connection,
-    stream_id: StreamId,
-    header: &DatagramHeader,
-    mut max_size: Option<usize>,
+    mut datagrams: DatagramSender,
     stats: &mut DownloadStats,
 ) -> TunnelResult {
     let mut buffer = Vec::with_capacity(UDP_READ_SIZE);
     loop {
         buffer.clear();
-        let udp_payload_bytes = socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
-        let size = udp_payload_bytes + header.len();
-
-        // Most packets fit the last known limit. Check again before dropping one in case it grew.
-        if udp_payload_bytes > dgrams::MAX_UDP_PAYLOAD || max_size.is_some_and(|max| size > max) {
-            max_size = connection.max_datagram_size();
-        }
-        if udp_payload_bytes <= dgrams::MAX_UDP_PAYLOAD && max_size.is_none_or(|max| size <= max) {
-            match connection.send_datagram(header.encode(&buffer)) {
-                Ok(()) => {
-                    stats.bytes += udp_payload_bytes as u64;
-                    continue;
-                }
-                Err(noq::SendDatagramError::TooLarge) => {
-                    // Noq can reject a send if the live limit fell since the last check.
-                    max_size = connection.max_datagram_size();
-                }
-                Err(error) => return Err(connect_error(error)),
-            }
-        }
-
-        stats.oversized_datagrams = stats.oversized_datagrams.saturating_add(1);
-        if stats.oversized_datagrams == 1 {
-            let max_udp_payload_bytes = max_size
-                .and_then(|max| max.checked_sub(header.len()))
-                .map(|max| max.min(dgrams::MAX_UDP_PAYLOAD));
-            tracing::warn!(
-                id = connection.stable_id(),
-                %stream_id,
-                udp_payload_bytes,
-                max_udp_payload_bytes,
-                "Dropping oversized CONNECT-UDP reply"
-            );
-        }
+        socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
+        datagrams.send(connection, &buffer, stats)?;
     }
 }
 
@@ -380,46 +304,5 @@ fn set_dont_fragment(socket: &UdpSocket, target: SocketAddr) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn selects_the_reply_transport_for_each_substrate() {
-        for (substrate, quic, http, expected) in [
-            (Substrate::Auto, true, Some(true), Some(false)),
-            (Substrate::Auto, true, Some(false), Some(true)),
-            (Substrate::Auto, false, Some(true), Some(true)),
-            (Substrate::Auto, true, None, Some(true)),
-            (Substrate::Reliable, true, Some(true), Some(true)),
-            (Substrate::Unreliable, true, Some(true), Some(false)),
-            (Substrate::Unreliable, true, Some(false), None),
-            (Substrate::Unreliable, false, Some(true), None),
-            (Substrate::Unreliable, true, None, None),
-        ] {
-            let (_send, mut settings) = watch::channel(http);
-            assert_eq!(
-                use_capsules(substrate, quic, &mut settings, Duration::ZERO)
-                    .await
-                    .ok(),
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn waits_for_peer_datagram_settings_before_selecting_a_mode() {
-        let (send, mut settings) = watch::channel(None);
-        let mode = use_capsules(Substrate::Auto, true, &mut settings, Duration::from_secs(5));
-        let peer_settings = async {
-            tokio::task::yield_now().await;
-            send.send(Some(true)).unwrap();
-        };
-
-        let (capsules, ()) = tokio::join!(mode, peer_settings);
-        assert!(!capsules.unwrap());
     }
 }

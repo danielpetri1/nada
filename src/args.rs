@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -8,11 +9,7 @@ const DEFAULT_RELAY_ADDRESS: &str = "[::1]:443";
 
 /// Nada's command-line entry point.
 #[derive(Parser, Debug)]
-#[command(
-    name = "nada",
-    version,
-    about = "Forward TCP and UDP over HTTP/3 using CONNECT and CONNECT-UDP"
-)]
+#[command(name = "nada", version, about = "Tunnel TCP, UDP, and IP over HTTP/3")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -20,7 +17,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run a relay that accepts CONNECT and CONNECT-UDP requests over HTTP/3.
+    /// Run the HTTP/3 MASQUE relay.
     Relay(RelayArgs),
 }
 
@@ -46,7 +43,7 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
 
-    /// Transport for CONNECT-UDP replies.
+    /// Transport for UDP and IP tunnel replies.
     #[arg(long, value_enum, default_value = "auto")]
     pub substrate: Substrate,
 
@@ -63,6 +60,15 @@ pub struct RelayArgs {
     )]
     pub connect_ports: Vec<ConnectPorts>,
 
+    /// Attach an existing Linux TUN and assign its peer address(es) to one CONNECT-IP session. Repeat per interface.
+    #[arg(
+        long,
+        env = "RELAY_CONNECT_IP",
+        value_name = "TUN=PEER[+PEER]",
+        value_delimiter = ','
+    )]
+    pub connect_ip: Vec<IpInterface>,
+
     /// Log verbosity.
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
     pub log_level: String,
@@ -76,13 +82,84 @@ pub struct RelayArgs {
     pub qlog: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct IpInterface {
+    pub name: String,
+    pub peers: Vec<IpAddr>,
+}
+
+fn interface_name(value: &str) -> Result<String, &'static str> {
+    if value.is_empty()
+        || value.len() > 15
+        || matches!(value, "." | "..")
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return Err("expected a Linux interface name of 1 to 15 letters, digits, dots, underscores or hyphens");
+    }
+    Ok(value.to_owned())
+}
+
+impl FromStr for IpInterface {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, values) = value.split_once('=').ok_or("expected TUN=PEER[+PEER]")?;
+        let mut peers: Vec<IpAddr> = Vec::new();
+        for value in values.split('+') {
+            let peer: IpAddr = value
+                .parse()
+                .map_err(|_| "expected an IPv4 or IPv6 peer address")?;
+            if peer.is_unspecified()
+                || peer.is_loopback()
+                || peer.is_multicast()
+                || matches!(peer, IpAddr::V4(v4) if v4.is_broadcast())
+                || matches!(peer, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+            {
+                return Err("expected a unicast peer address");
+            }
+            if peers.iter().any(|ip| ip.is_ipv4() == peer.is_ipv4()) {
+                return Err("each TUN accepts one address per IP version");
+            }
+            peers.push(peer);
+        }
+        Ok(Self {
+            name: interface_name(name)?,
+            peers,
+        })
+    }
+}
+
+impl RelayArgs {
+    pub fn validate_interfaces(&self) -> Result<(), &'static str> {
+        if self.connect_ip.is_empty() {
+            return Ok(());
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("CONNECT-IP forwarding requires Linux");
+        }
+        let mut names = HashSet::new();
+        let mut peers = HashSet::new();
+        for ip in &self.connect_ip {
+            if !names.insert(&ip.name) {
+                return Err("each CONNECT-IP tunnel needs a distinct interface");
+            }
+            if !ip.peers.iter().all(|addr| peers.insert(*addr)) {
+                return Err("each CONNECT-IP interface needs a unique peer address");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Substrate {
     /// Prefer QUIC DATAGRAM frames when negotiated, falling back to capsules.
     Auto,
     /// Send DATAGRAM capsules over the request stream.
     Reliable,
-    /// Require QUIC DATAGRAM support to establish a UDP tunnel.
+    /// Require QUIC DATAGRAM support to establish a datagram-based tunnel.
     Unreliable,
 }
 
@@ -161,6 +238,30 @@ mod tests {
                 parse_relay(&["--substrate", value]).unwrap().substrate,
                 substrate
             );
+        }
+    }
+
+    #[test]
+    fn parses_dual_stack_and_single_family_interfaces() {
+        let relay = parse_relay(&[
+            "--connect-ip",
+            "tun0=192.0.2.2+2001:db8::2,tun1=2001:db8::3",
+        ])
+        .unwrap();
+        assert_eq!(relay.connect_ip[0].peers.len(), 2);
+        assert_eq!(
+            relay.connect_ip[1].peers,
+            ["2001:db8::3".parse::<IpAddr>().unwrap()]
+        );
+        for entry in [
+            "tun0",
+            "../tun=192.0.2.1",
+            "tun0=::",
+            "tun0=::ffff:192.0.2.2",
+            "tun0=ff02::1",
+            "tun0=192.0.2.2+192.0.2.3",
+        ] {
+            assert!(parse_relay(&["--connect-ip", entry]).is_err(), "{entry}");
         }
     }
 

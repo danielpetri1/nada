@@ -2,11 +2,12 @@
   <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
-Nada is a MASQUE relay that securely tunnels TCP and UDP over HTTP/3.
+Nada is a MASQUE relay that securely tunnels TCP, UDP, and IP over HTTP/3.
 
 ## Technology stack
 
 [![DOI 10.1145/3822163.3827938](docs/assets/doi-3822163.3827938.svg)](https://doi.org/10.1145/3822163.3827938)
+[![DOI 10.1145/3822163.3827940](docs/assets/doi-3822163.3827940.svg)](https://dl.acm.org/doi/10.1145/3822163.3827940)
 [![DOI 10.2313/NET-2026-05-1_10](docs/assets/doi-NET-2026-05-1_10.svg)](https://doi.org/10.2313/NET-2026-05-1_10)
 
 Nada is based on:
@@ -14,6 +15,7 @@ Nada is based on:
 - [HTTP/3 CONNECT](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4) (RFC 9114)
 - [CONNECT-UDP](https://datatracker.ietf.org/doc/rfc9298/) (RFC 9298)
     - [HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html#section-3) (RFC 9220)
+- [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484.html) (RFC 9484)
 - [HTTP Datagrams and the Capsule Protocol](https://datatracker.ietf.org/doc/rfc9297/) (RFC 9297)
 - [HTTP/3 stream prioritization](https://datatracker.ietf.org/doc/rfc9218/) (RFC 9218)
 - [Multipath QUIC](https://www.rfc-editor.org/info/rfc10069/) (RFC 10069)
@@ -35,7 +37,7 @@ Should the primary path fail, MASQUE Nada continues forwarding traffic over back
 
 ### Reliable and unreliable transmission
 
-The relay sends CONNECT-UDP replies in
+The relay sends CONNECT-UDP and CONNECT-IP replies in
 QUIC DATAGRAM frames when negotiated and falls back to DATAGRAM capsules if needed.
 `--substrate reliable` retrofits QUIC's loss recovery mechanism.
 
@@ -68,7 +70,7 @@ source ./env.sh
 nada relay
 ```
 
-See `nada relay --help` for options.
+See `nada relay --help` for options and the [documentation](docs/) for more information on how to use Nada.
 
 ### Experimental features
 

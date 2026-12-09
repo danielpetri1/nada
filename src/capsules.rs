@@ -1,6 +1,6 @@
 //! Capsule Protocol implementation by Alexander Fink
 
-use crate::dgrams::{decode_dgram, CONTEXT_ID_VARINT_LEN, MAX_UDP_PAYLOAD, UDP_PAYLOAD_CONTEXT_ID};
+use crate::dgrams::{decode_dgram, CONTEXT_ID_VARINT_LEN, MAX_UDP_PAYLOAD, PAYLOAD_CONTEXT_ID};
 use bytes::BytesMut;
 use octets::{varint_len, Octets, OctetsMut};
 use std::io;
@@ -11,58 +11,122 @@ const DGRAM_CAPSULE_TYPE_LEN: usize = varint_len(CAPSULE_TYPE_DATAGRAM);
 const MAX_VARINT_SIZE_BYTES: usize = 8;
 
 /// Append a Datagram Capsule without allocating a separate buffer for it.
-pub fn append_datagram_capsule(batch: &mut BytesMut, udp_payload: &[u8]) {
+pub fn append_datagram_capsule(batch: &mut BytesMut, payload: &[u8]) {
     let mut header = [0; DGRAM_CAPSULE_TYPE_LEN + MAX_VARINT_SIZE_BYTES + CONTEXT_ID_VARINT_LEN];
     let mut output = OctetsMut::with_slice(&mut header);
     output
         .put_varint(CAPSULE_TYPE_DATAGRAM)
         .expect("capsule type fits");
     output
-        .put_varint((CONTEXT_ID_VARINT_LEN + udp_payload.len()) as u64)
+        .put_varint((CONTEXT_ID_VARINT_LEN + payload.len()) as u64)
         .expect("capsule length fits");
     output
-        .put_varint(UDP_PAYLOAD_CONTEXT_ID)
+        .put_varint(PAYLOAD_CONTEXT_ID)
         .expect("context ID fits");
     let header_len = output.off();
-    batch.reserve(header_len + udp_payload.len());
+    batch.reserve(header_len + payload.len());
     batch.extend_from_slice(&header[..header_len]);
-    batch.extend_from_slice(udp_payload);
+    batch.extend_from_slice(payload);
 }
 
-/// Incrementally decodes capsules, preserving UDP message boundaries.
+pub const ADDRESS_REQUEST: u64 = 0x02;
+pub const DRAFT_ADDRESS_REQUEST: u64 = 0x1eca6a01;
+
+pub fn append_capsule(batch: &mut BytesMut, kind: u64, body: &[u8]) {
+    let mut buffer = [0; 2 * MAX_VARINT_SIZE_BYTES];
+    let mut header = OctetsMut::with_slice(&mut buffer);
+    header.put_varint(kind).expect("known capsule type");
+    header
+        .put_varint(body.len() as u64)
+        .expect("bounded capsule body");
+    let len = header.off();
+    batch.extend_from_slice(&buffer[..len]);
+    batch.extend_from_slice(body);
+}
+
+pub enum Capsule<'a> {
+    Datagram(&'a [u8]),
+    AddressRequest { kind: u64, body: &'a [u8] },
+}
+
+/// Incrementally decodes capsules, preserving packet boundaries.
 /// Unknown capsule types/context IDs are skipped.
-#[derive(Default)]
 pub struct CapsuleDeframer {
     header: [u8; 2 * MAX_VARINT_SIZE_BYTES],
     header_len: usize,
     remaining: u64,
-    is_datagram: bool,
+    kind: Option<u64>,
+    max_payload: usize,
+    ip_controls: bool,
     partial_body: Vec<u8>,
 }
 
+impl Default for CapsuleDeframer {
+    fn default() -> Self {
+        Self::new(MAX_UDP_PAYLOAD, false)
+    }
+}
+
 impl CapsuleDeframer {
-    /// Consume part or all of one capsule. The caller keeps reading while input remains.
+    pub fn new(max_payload: usize, ip_controls: bool) -> Self {
+        Self {
+            header: [0; 2 * MAX_VARINT_SIZE_BYTES],
+            header_len: 0,
+            remaining: 0,
+            kind: None,
+            max_payload,
+            ip_controls,
+            partial_body: Vec::new(),
+        }
+    }
+
     pub fn read<'a, 'input: 'a>(
         &'a mut self,
         input: &mut &'input [u8],
     ) -> io::Result<Option<&'a [u8]>> {
+        match self.read_capsule(input)? {
+            Some(Capsule::Datagram(payload)) => Ok(Some(payload)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Consume part or all of one capsule. The caller keeps reading while input remains.
+    pub fn read_capsule<'a, 'input: 'a>(
+        &'a mut self,
+        input: &mut &'input [u8],
+    ) -> io::Result<Option<Capsule<'a>>> {
         if self.remaining == 0 {
             self.partial_body.clear();
             let Some((kind, length)) = self.read_header(input) else {
                 return Ok(None);
             };
             self.remaining = length;
-            self.is_datagram = kind == CAPSULE_TYPE_DATAGRAM
-                && length <= (MAX_UDP_PAYLOAD + MAX_VARINT_SIZE_BYTES) as u64;
+            self.kind = match kind {
+                CAPSULE_TYPE_DATAGRAM
+                    if length <= (self.max_payload + MAX_VARINT_SIZE_BYTES) as u64 =>
+                {
+                    Some(kind)
+                }
+                ADDRESS_REQUEST | DRAFT_ADDRESS_REQUEST if self.ip_controls => {
+                    if length > u16::MAX as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "address request too large",
+                        ));
+                    }
+                    Some(kind)
+                }
+                _ => None,
+            };
         }
 
         let count = self.remaining.min(input.len() as u64) as usize;
         let (body, rest) = input.split_at(count);
         *input = rest;
         self.remaining -= count as u64;
-        if !self.is_datagram {
+        let Some(kind) = self.kind else {
             return Ok(None);
-        }
+        };
 
         // Borrow a contiguous body directly. Only fragmented bodies need scratch space.
         let body = if self.remaining == 0 && self.partial_body.is_empty() {
@@ -74,7 +138,13 @@ impl CapsuleDeframer {
             }
             &self.partial_body
         };
-        Ok(decode_dgram(body)?.filter(|payload| payload.len() <= MAX_UDP_PAYLOAD))
+        if kind == CAPSULE_TYPE_DATAGRAM {
+            Ok(decode_dgram(body)?
+                .filter(|payload| payload.len() <= self.max_payload)
+                .map(Capsule::Datagram))
+        } else {
+            Ok(Some(Capsule::AddressRequest { kind, body }))
+        }
     }
 
     pub fn finish(&self) -> io::Result<()> {
@@ -202,6 +272,38 @@ mod tests {
             assert!(decoder.read(&mut truncated).unwrap().is_none());
             assert!(decoder.finish().is_err());
         }
+    }
+
+    #[test]
+    fn packet_tunnels_preserve_large_ipv6_packets_and_fragmented_address_requests() {
+        let max_ipv6 = 40 + usize::from(u16::MAX);
+        let payload = vec![0x60; max_ipv6];
+        let request = [1, 4, 0, 0, 0, 0, 32];
+        let mut wire = BytesMut::new();
+        append_capsule(&mut wire, DRAFT_ADDRESS_REQUEST, &request);
+        append_datagram_capsule(&mut wire, &payload);
+        let mut decoder = CapsuleDeframer::new(max_ipv6, true);
+        let mut count = 0;
+        for mut chunk in wire.chunks(3) {
+            while !chunk.is_empty() {
+                match decoder.read_capsule(&mut chunk).unwrap() {
+                    Some(Capsule::AddressRequest { kind, body }) => {
+                        assert_eq!(kind, DRAFT_ADDRESS_REQUEST);
+                        assert_eq!(body, request);
+                        assert_eq!(count, 0);
+                        count += 1;
+                    }
+                    Some(Capsule::Datagram(packet)) => {
+                        assert_eq!(packet, payload);
+                        assert_eq!(count, 1);
+                        count += 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert_eq!(count, 2);
+        decoder.finish().unwrap();
     }
 
     #[test]

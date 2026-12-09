@@ -18,7 +18,7 @@ octets = "0.3.0"
 percent-encoding = "2.3"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 sfv = "0.16.0"
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi"] }
 

@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 
 /// Maximum UDP payload carried in a capsule, valid for IPv4 and IPv6.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
-pub const UDP_PAYLOAD_CONTEXT_ID: u64 = 0;
-pub const CONTEXT_ID_VARINT_LEN: usize = varint_len(UDP_PAYLOAD_CONTEXT_ID);
+pub const PAYLOAD_CONTEXT_ID: u64 = 0;
+pub const CONTEXT_ID_VARINT_LEN: usize = varint_len(PAYLOAD_CONTEXT_ID);
 
 const RECEIVE_QUEUE: usize = 64;
 
@@ -32,7 +32,7 @@ impl DatagramHeader {
         debug_assert_eq!(id % 4, 0, "HTTP datagrams use request stream IDs");
         header.put_varint(id / 4).expect("quarter stream ID fits");
         header
-            .put_varint(UDP_PAYLOAD_CONTEXT_ID)
+            .put_varint(PAYLOAD_CONTEXT_ID)
             .expect("context ID fits");
         let len = header.off();
         Self { bytes, len }
@@ -42,10 +42,10 @@ impl DatagramHeader {
         self.len
     }
 
-    pub fn encode(&self, udp_payload: &[u8]) -> Bytes {
-        let mut datagram = BytesMut::with_capacity(self.len + udp_payload.len());
+    pub fn encode(&self, payload: &[u8]) -> Bytes {
+        let mut datagram = BytesMut::with_capacity(self.len + payload.len());
         datagram.extend_from_slice(&self.bytes[..self.len]);
-        datagram.extend_from_slice(udp_payload);
+        datagram.extend_from_slice(payload);
         datagram.freeze()
     }
 }
@@ -59,7 +59,7 @@ pub fn decode_dgram(datagram: &[u8]) -> io::Result<Option<&[u8]>> {
             "missing or truncated datagram context ID",
         )
     })?;
-    Ok((context == UDP_PAYLOAD_CONTEXT_ID).then(|| &datagram[input.off()..]))
+    Ok((context == PAYLOAD_CONTEXT_ID).then(|| &datagram[input.off()..]))
 }
 
 struct Route {
@@ -120,7 +120,7 @@ impl DatagramRouter {
                 Ok(Some(payload)) => payload.len(),
                 Ok(None) => continue,
                 Err(_) => {
-                    // An unreadable CONNECT-UDP Context ID only invalidates this QUIC datagram.
+                    // An unreadable Context ID only invalidates this QUIC datagram.
                     drops.invalid_context.fetch_add(1, Relaxed);
                     continue;
                 }
@@ -143,7 +143,7 @@ pub struct DatagramFlow {
 }
 
 impl DatagramFlow {
-    /// Receive a UDP payload after the router has validated its Context ID.
+    /// Receive a packet after the router has validated its Context ID.
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.receive.recv().await
     }
@@ -157,7 +157,7 @@ impl Drop for DatagramFlow {
                 id = self.router.connection_id,
                 stream_id = %self.id,
                 receive_queue_drops = route.dropped,
-                "UDP tunnel receive queue overflowed"
+                "Tunnel receive queue overflowed"
             );
         }
     }
