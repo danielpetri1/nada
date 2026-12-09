@@ -48,6 +48,7 @@ type TunnelResult = Result<(), (Code, Error)>;
 
 const DATAGRAM_READ_BATCH: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+const EXTRA_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct RelayState {
     args: RelayArgs,
@@ -153,9 +154,11 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
                     // noq schedules by local status, independently of the peer's status.
                     Ok(PathEvent::Established { id: path_id, .. }) if path_id != PathId::ZERO => {
                         if let Some(path) = connection.path(path_id) {
+                            // Keep extra paths alive while the primary is being declared lost.
+                            let _ = path.set_max_idle_timeout(Some(EXTRA_PATH_IDLE_TIMEOUT));
                             match path.set_status(PathStatus::Backup) {
-                                Ok(_) => tracing::debug!(id, %path_id, "QUIC backup path established"),
-                                Err(error) => tracing::debug!(id, %path_id, %error, "Could not set QUIC backup status"),
+                                Ok(_) => tracing::debug!(id, %path_id, "QUIC extra path established"),
+                                Err(error) => tracing::debug!(id, %path_id, %error, "Could not set QUIC extra path status"),
                             }
                         }
                     }

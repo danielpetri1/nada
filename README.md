@@ -33,7 +33,7 @@ TLS 1.3 key agreement by default. Both combine ECDHE with
 ### Cyberresilience
 
 MPQUIC clients can establish redundant paths to the Nada relay.
-Should the primary path fail, MASQUE Nada continues forwarding traffic over backup paths.
+Should the primary path fail, MASQUE Nada continues forwarding traffic over the extra paths.
 
 ### Reliable and unreliable transmission
 

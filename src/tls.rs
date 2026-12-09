@@ -20,6 +20,8 @@ use std::{
 const QLOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/qlog");
 const TLS_KEY_LOG_PATH: &str = "secrets/tls-relay.key";
 const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768:SecP256r1MLKEM768";
+// Leave space for QUIC and HTTP Datagram headers around a 1200-byte inner packet.
+const INITIAL_MTU: u16 = 1280;
 
 pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
     let provider = match env::var("TLS_CURVES_LIST") {
@@ -55,7 +57,7 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
 
     let mut transport = TransportConfig::default();
     transport
-        .min_mtu(args.min_udp_payload)
+        .initial_mtu(INITIAL_MTU)
         .max_idle_timeout(Some(Duration::from_secs(120).try_into()?))
         .max_concurrent_bidi_streams(VarInt::from_u32(1000))
         .receive_window(VarInt::from_u32(8 * 1024 * 1024))
@@ -65,7 +67,7 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
 
     if args.multipath {
         transport
-            .max_concurrent_multipath_paths(2)
+            .max_concurrent_multipath_paths(args.max_paths)
             .default_path_keep_alive_interval(Some(Duration::from_secs(1)))
             .default_path_max_idle_timeout(Some(Duration::from_secs(3)));
     }

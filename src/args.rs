@@ -27,13 +27,13 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_ADDRESS", value_name = "ADDRESS", default_value = DEFAULT_RELAY_ADDRESS)]
     pub listen: SocketAddr,
 
-    /// Negotiate QUIC multipath with one primary path and one backup path.
+    /// Negotiate QUIC multipath with one primary path and extra paths for failover.
     #[arg(long)]
     pub multipath: bool,
 
-    /// Minimum UDP payload size supported by every QUIC path, in bytes.
-    #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u16).range(1200..))]
-    pub min_udp_payload: u16,
+    /// Maximum concurrent QUIC paths per connection, including the primary.
+    #[arg(long, requires = "multipath", default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..))]
+    pub max_paths: u32,
 
     /// Path to the TLS certificate.
     #[arg(long, env = "RELAY_CERT")]
