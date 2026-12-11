@@ -1,5 +1,6 @@
 mod datagram;
 mod device;
+mod ethernet;
 mod ip;
 mod packet;
 mod socket;
@@ -16,6 +17,7 @@ use crate::{
     tls, Error,
 };
 use bytes::Bytes;
+use device::Kind;
 use futures_util::StreamExt;
 use h3::{
     error::{Code, StreamError},
@@ -58,6 +60,7 @@ struct RelayState {
     tcp_tunnels: AtomicU64,
     udp_tunnels: AtomicU64,
     ip_tunnels: AtomicU64,
+    ethernet_tunnels: AtomicU64,
     datagram_drops: DatagramDrops,
 }
 
@@ -95,6 +98,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
         tcp_tunnels: AtomicU64::default(),
         udp_tunnels: AtomicU64::default(),
         ip_tunnels: AtomicU64::default(),
+        ethernet_tunnels: AtomicU64::default(),
         datagram_drops: DatagramDrops::default(),
     });
     log_heartbeat(&endpoint, &relay);
@@ -146,6 +150,7 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
         ip_tunnels = relay.ip_tunnels.load(Relaxed),
+        ethernet_tunnels = relay.ethernet_tunnels.load(Relaxed),
         datagram_drops_send_buffer_full = relay.datagram_drops.send_buffer_full.load(Relaxed),
         datagram_drops_no_route = relay.datagram_drops.no_route.load(Relaxed),
         datagram_drops_queue_full = relay.datagram_drops.queue_full.load(Relaxed),
@@ -309,7 +314,10 @@ async fn serve_request(
                     udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
                 }
                 RequestTarget::Ip => {
-                    packet::forward(&relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(Kind::Tun, &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                }
+                RequestTarget::Ethernet => {
+                    packet::forward(Kind::Tap, &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
                 }
             }
         } => result,
@@ -429,6 +437,7 @@ enum RequestTarget {
     Tcp(Destination),
     Udp(Destination),
     Ip,
+    Ethernet,
 }
 
 fn request_target(
@@ -449,7 +458,9 @@ fn request_target(
             .authority()
             .and_then(|authority| tcp_target(authority.as_str()))
             .map(RequestTarget::Tcp),
-        Some(&protocol @ (Protocol::CONNECT_UDP | Protocol::CONNECT_IP)) => {
+        Some(
+            &protocol @ (Protocol::CONNECT_UDP | Protocol::CONNECT_IP | Protocol::CONNECT_ETHERNET),
+        ) => {
             if uri.scheme_str() != Some("https")
                 || uri.authority().is_none()
                 || uri.query().is_some()
@@ -466,6 +477,9 @@ fn request_target(
             match protocol {
                 Protocol::CONNECT_UDP => masque_target(uri.path()).map(RequestTarget::Udp),
                 Protocol::CONNECT_IP if ip_path(uri.path()) => Some(RequestTarget::Ip),
+                Protocol::CONNECT_ETHERNET if ethernet_path(uri.path()) => {
+                    Some(RequestTarget::Ethernet)
+                }
                 _ => None,
             }
         }
@@ -497,6 +511,14 @@ fn ip_path(path: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// The URI Template has no variables. The paper's client omits the trailing slash.
+fn ethernet_path(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("/.well-known/masque/ethernet"),
+        Some("" | "/")
+    )
 }
 
 async fn resolve_hostname(
@@ -578,6 +600,41 @@ mod tests {
                 Err(StatusCode::BAD_REQUEST)
             );
         }
+    }
+
+    #[test]
+    fn connect_ethernet_accepts_the_well_known_path() {
+        let target = |path: &str, protocol| {
+            let uri = format!("https://relay.example/.well-known/masque/{path}");
+            request_target(&request(&uri, Some(protocol)), &[])
+        };
+        for path in ["ethernet/", "ethernet"] {
+            assert_eq!(
+                target(path, Protocol::CONNECT_ETHERNET),
+                Ok(RequestTarget::Ethernet)
+            );
+            assert_eq!(
+                target(path, Protocol::CONNECT_IP),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+        for path in ["ethernet/1/", "ethernetx", "ethernet/?vlan=1", "ip/*/*/"] {
+            assert_eq!(
+                target(path, Protocol::CONNECT_ETHERNET),
+                Err(StatusCode::BAD_REQUEST),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            request_target(
+                &request(
+                    "http://relay.example/.well-known/masque/ethernet/",
+                    Some(Protocol::CONNECT_ETHERNET)
+                ),
+                &[]
+            ),
+            Err(StatusCode::BAD_REQUEST)
+        );
     }
 
     #[test]

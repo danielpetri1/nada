@@ -13,7 +13,11 @@ const DEFAULT_RELAY_ADDRESS: &str = "[::1]:443";
 
 /// Nada's command-line entry point.
 #[derive(Parser, Debug)]
-#[command(name = "nada", version, about = "Tunnel TCP, UDP, and IP over HTTP/3")]
+#[command(
+    name = "nada",
+    version,
+    about = "Tunnel TCP, UDP, IP, and Ethernet over HTTP/3"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -52,7 +56,7 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
 
-    /// Transport for UDP and IP tunnel replies.
+    /// Transport for UDP, IP, and Ethernet tunnel replies.
     #[arg(long, value_enum, default_value = "auto")]
     pub substrate: Substrate,
 
@@ -86,7 +90,17 @@ pub struct RelayArgs {
         value_name = "TUN=PEER[+PEER]",
         value_delimiter = ','
     )]
-    pub connect_ip: Vec<IpInterface>,
+    pub connect_ip: Vec<Interface>,
+
+    /// Attach an existing Linux TAP to one CONNECT-Ethernet session. Repeat per interface.
+    #[arg(
+        long,
+        env = "RELAY_CONNECT_ETHERNET",
+        value_name = "TAP",
+        value_delimiter = ',',
+        value_parser = tap_interface
+    )]
+    pub connect_ethernet: Vec<Interface>,
 
     /// Log verbosity.
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
@@ -101,8 +115,9 @@ pub struct RelayArgs {
     pub qlog: bool,
 }
 
+/// A preconfigured TUN with the peer addresses of its IP tunnel, or a TAP without any.
 #[derive(Debug, Clone)]
-pub struct IpInterface {
+pub struct Interface {
     pub name: String,
     pub peers: Vec<IpAddr>,
 }
@@ -120,7 +135,14 @@ fn interface_name(value: &str) -> Result<String, &'static str> {
     Ok(value.to_owned())
 }
 
-impl FromStr for IpInterface {
+fn tap_interface(value: &str) -> Result<Interface, &'static str> {
+    Ok(Interface {
+        name: interface_name(value)?,
+        peers: Vec::new(),
+    })
+}
+
+impl FromStr for Interface {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -152,21 +174,20 @@ impl FromStr for IpInterface {
 
 impl RelayArgs {
     pub fn validate_interfaces(&self) -> Result<(), &'static str> {
-        if self.connect_ip.is_empty() {
-            return Ok(());
-        }
-        if !cfg!(target_os = "linux") {
-            return Err("CONNECT-IP forwarding requires Linux");
-        }
         let mut names = HashSet::new();
         let mut peers = HashSet::new();
-        for ip in &self.connect_ip {
-            if !names.insert(&ip.name) {
-                return Err("each CONNECT-IP tunnel needs a distinct interface");
+        for interface in self.connect_ip.iter().chain(&self.connect_ethernet) {
+            if !names.insert(&interface.name) {
+                return Err(
+                    "each CONNECT-IP or CONNECT-Ethernet tunnel needs a distinct interface",
+                );
             }
-            if !ip.peers.iter().all(|addr| peers.insert(*addr)) {
+            if !interface.peers.iter().all(|addr| peers.insert(*addr)) {
                 return Err("each CONNECT-IP interface needs a unique peer address");
             }
+        }
+        if !names.is_empty() && !cfg!(target_os = "linux") {
+            return Err("CONNECT-IP and CONNECT-Ethernet forwarding require Linux");
         }
         Ok(())
     }
@@ -335,6 +356,44 @@ mod tests {
             "tun0=192.0.2.2+192.0.2.3",
         ] {
             assert!(parse_relay(&["--connect-ip", entry]).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn parses_ethernet_interfaces_and_requires_distinct_names() {
+        for options in [
+            &["--connect-ethernet", "tap0,tap1"][..],
+            &["--connect-ethernet", "tap0", "--connect-ethernet", "tap1"][..],
+        ] {
+            let relay = parse_relay(options).unwrap();
+            let names: Vec<_> = relay.connect_ethernet.iter().map(|tap| &tap.name).collect();
+            assert_eq!(names, ["tap0", "tap1"]);
+            assert!(relay
+                .connect_ethernet
+                .iter()
+                .all(|tap| tap.peers.is_empty()));
+        }
+        for entry in ["", "tap0,", "../tap", "tap0=192.0.2.2", "a-sixteen-byte-x"] {
+            assert!(
+                parse_relay(&["--connect-ethernet", entry]).is_err(),
+                "{entry}"
+            );
+        }
+
+        assert!(parse_relay(&[]).unwrap().validate_interfaces().is_ok());
+        for options in [
+            &["--connect-ethernet", "tap0,tap0"][..],
+            &[
+                "--connect-ethernet",
+                "nada0",
+                "--connect-ip",
+                "nada0=192.0.2.2",
+            ][..],
+        ] {
+            assert_eq!(
+                parse_relay(options).unwrap().validate_interfaces(),
+                Err("each CONNECT-IP or CONNECT-Ethernet tunnel needs a distinct interface")
+            );
         }
     }
 

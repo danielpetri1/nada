@@ -2,7 +2,7 @@
   <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
-Nada is a MASQUE relay that securely tunnels TCP, UDP, and IP over HTTP/3.
+Nada is a MASQUE relay that securely tunnels TCP, UDP, IP, and Ethernet over HTTP/3.
 
 ## Technology stack
 
@@ -16,6 +16,7 @@ Nada is based on:
 - [CONNECT-UDP](https://datatracker.ietf.org/doc/rfc9298/) (RFC 9298)
     - [HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html#section-3) (RFC 9220)
 - [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484.html) (RFC 9484)
+- [CONNECT-Ethernet](https://datatracker.ietf.org/doc/draft-ietf-masque-connect-ethernet/) (IETF draft)
 - [HTTP Datagrams and the Capsule Protocol](https://datatracker.ietf.org/doc/rfc9297/) (RFC 9297)
 - [HTTP/3 stream prioritization](https://datatracker.ietf.org/doc/rfc9218/) (RFC 9218)
 - [Multipath QUIC](https://www.rfc-editor.org/info/rfc10069/) (RFC 10069)
@@ -37,9 +38,11 @@ Should the primary path fail, MASQUE Nada continues forwarding traffic over the 
 
 ### Reliable and unreliable transmission
 
-The relay sends CONNECT-UDP and CONNECT-IP replies in
+The relay sends CONNECT-UDP, CONNECT-IP, and CONNECT-Ethernet replies in
 QUIC DATAGRAM frames when negotiated and falls back to DATAGRAM capsules if needed.
 `--substrate reliable` retrofits QUIC's loss recovery mechanism.
+
+CONNECT (TCP) always carries traffic in HTTP/3 DATA frames, regardless of the `--substrate` setting.
 
 ### Tunnel prioritization
 
@@ -70,6 +73,7 @@ source ./env.sh
 nada relay
 ```
 
+On Linux, [configure a TUN or TAP](docs/linux-tunnels.md) to enable CONNECT-IP or CONNECT-Ethernet.
 See `nada relay --help` for options and the [documentation](docs/) for more information on how to use Nada.
 
 ### Experimental features

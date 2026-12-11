@@ -15,3 +15,6 @@ export TLS_CURVES_LIST="X25519MLKEM768:SecP256r1MLKEM768"
 
 # Optional Linux CONNECT-IP tunnel interfaces
 # export RELAY_CONNECT_IP="nada-ip0=192.0.2.18+2001:db8:18::2"
+
+# Optional Linux CONNECT-Ethernet TAP interfaces
+# export RELAY_CONNECT_ETHERNET="nada-tap0"
