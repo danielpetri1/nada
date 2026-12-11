@@ -55,6 +55,14 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         );
     }
 
+    let transport = transport_config(args)?;
+
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+fn transport_config(args: &RelayArgs) -> Result<TransportConfig, Error> {
     let mut transport = TransportConfig::default();
     transport
         .initial_mtu(INITIAL_MTU)
@@ -63,7 +71,8 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         .receive_window(VarInt::from_u32(8 * 1024 * 1024))
         .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
         .datagram_receive_buffer_size(Some(1024 * 1024))
-        .datagram_send_buffer_size(1024 * 1024);
+        .datagram_send_buffer_size(1024 * 1024)
+        .congestion_controller_factory(args.cc.factory());
 
     if args.multipath {
         transport
@@ -82,9 +91,7 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         transport.qlog_from_path(QLOG_DIR, "nada");
     }
 
-    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
+    Ok(transport)
 }
 
 #[derive(Debug)]
@@ -184,6 +191,28 @@ mod tests {
     fn invalid_group_lists_are_rejected() {
         for curves in ["", "X25519:", "X25519MLKEM768:invalid"] {
             assert!(crypto_provider(curves).is_err(), "{curves:?}");
+        }
+    }
+
+    #[test]
+    fn transport_config_accepts_every_congestion_controller() {
+        use crate::args::{Cli, Command};
+        use clap::Parser;
+
+        for cc in ["bbr3", "cubic", "newreno"] {
+            let Command::Relay(args) = Cli::try_parse_from([
+                "nada",
+                "relay",
+                "--cert",
+                "unused-cert",
+                "--key",
+                "unused-key",
+                "--cc",
+                cc,
+            ])
+            .unwrap()
+            .command;
+            assert!(transport_config(&args).is_ok(), "{cc}");
         }
     }
 }

@@ -81,7 +81,13 @@ fn heartbeat_interval() -> time::Interval {
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.validate_interfaces()?;
     let endpoint = socket::endpoint(&args, tls::server_config(&args)?)?;
-    tracing::info!(address = %endpoint.local_addr()?, substrate = %args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
+    tracing::info!(
+        address = %endpoint.local_addr()?,
+        substrate = %args.substrate,
+        cc = %args.cc,
+        multipath = args.multipath,
+        "HTTP/3 relay listening"
+    );
 
     let relay = Arc::new(RelayState {
         args,
