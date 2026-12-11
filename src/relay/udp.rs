@@ -1,16 +1,15 @@
-use super::datagram::{DatagramSender, Transport};
+use super::datagram::{from_client, CapsuleSink, DatagramSender, Transport};
 use super::{
     connect_error, reply, resolve_hostname, stream_error, Destination, DownloadStats, RequestRecv,
     RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
     args::RelayArgs,
-    capsules::{append_datagram_capsule, CapsuleDeframer},
-    dgrams::{self, DatagramFlow, DatagramHeader},
+    capsules::{append_datagram_capsule, Capsule, CapsuleDeframer},
+    dgrams::{self, DatagramHeader},
     Error,
 };
-use bytes::{Buf, BytesMut};
-use h3::error::Code;
+use bytes::BytesMut;
 use http::StatusCode;
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
@@ -32,16 +31,15 @@ pub async fn forward(
     let id = transport.connection.stable_id();
     let stream_id = send.send_id();
     let header = DatagramHeader::new(stream_id);
-    let connect_timeout = Duration::from_secs(args.connect_timeout);
     let mode = async {
         transport
-            .use_capsules(header.len(), connect_timeout)
+            .use_capsules(header.len(), args.connect_timeout)
             .await
             .map_err(|_| SetupError::DatagramsRequired)
     };
     let (send_capsules, socket) = match tokio::try_join!(
         mode,
-        connect_target(&destination, connect_timeout, args.udp_recv_buffer)
+        connect_target(&destination, args.connect_timeout, args.udp_recv_buffer)
     ) {
         Ok(setup) => setup,
         Err(error) => {
@@ -91,9 +89,12 @@ pub async fn forward(
     {
         let upload = from_client(
             receive,
-            &socket,
             &mut transport.flow,
-            &mut stats.upload_bytes,
+            CapsuleDeframer::default(),
+            Upload {
+                socket: &socket,
+                bytes: &mut stats.upload_bytes,
+            },
         );
         let download_stats = &mut stats.download;
         let download = async {
@@ -123,34 +124,18 @@ pub async fn forward(
     send.finish().await.map_err(stream_error)
 }
 
-async fn from_client(
-    receive: &mut RequestRecv,
-    socket: &UdpSocket,
-    flow: &mut DatagramFlow,
-    bytes: &mut u64,
-) -> TunnelResult {
-    let mut capsules = CapsuleDeframer::default();
-    loop {
-        tokio::select! {
-            result = receive.recv_data() => {
-                let Some(mut data) = result.map_err(stream_error)? else {
-                    return capsules.finish().map_err(message_error);
-                };
-                while data.has_remaining() {
-                    let mut chunk = data.chunk();
-                    let len = chunk.len();
-                    while !chunk.is_empty() {
-                        if let Some(payload) = capsules.read(&mut chunk).map_err(message_error)? {
-                            *bytes += send_to_target(socket, payload).await.map_err(connect_error)? as u64;
-                        }
-                    }
-                    data.advance(len);
-                }
-            }
-            Some(payload) = flow.recv() => {
-                *bytes += send_to_target(socket, &payload).await.map_err(connect_error)? as u64;
-            }
+struct Upload<'a> {
+    socket: &'a UdpSocket,
+    bytes: &'a mut u64,
+}
+
+impl CapsuleSink for Upload<'_> {
+    async fn deliver(&mut self, capsule: Capsule<'_>) -> TunnelResult {
+        if let Capsule::Datagram(payload) = capsule {
+            let sent = send_to_target(self.socket, payload).await;
+            *self.bytes += sent.map_err(connect_error)? as u64;
         }
+        Ok(())
     }
 }
 
@@ -211,10 +196,6 @@ async fn from_target_datagrams(
         socket.recv_buf(&mut buffer).await.map_err(connect_error)?;
         datagrams.send(connection, &buffer, stats)?;
     }
-}
-
-fn message_error(error: io::Error) -> (Code, Error) {
-    (Code::H3_MESSAGE_ERROR, error.into())
 }
 
 #[derive(Debug)]

@@ -80,16 +80,6 @@ impl CapsuleDeframer {
         }
     }
 
-    pub fn read<'a, 'input: 'a>(
-        &'a mut self,
-        input: &mut &'input [u8],
-    ) -> io::Result<Option<&'a [u8]>> {
-        match self.read_capsule(input)? {
-            Some(Capsule::Datagram(payload)) => Ok(Some(payload)),
-            _ => Ok(None),
-        }
-    }
-
     /// Consume part or all of one capsule. The caller keeps reading while input remains.
     pub fn read_capsule<'a, 'input: 'a>(
         &'a mut self,
@@ -196,13 +186,23 @@ mod tests {
         capsule.freeze()
     }
 
+    fn read<'a, 'input: 'a>(
+        decoder: &'a mut CapsuleDeframer,
+        input: &mut &'input [u8],
+    ) -> io::Result<Option<&'a [u8]>> {
+        match decoder.read_capsule(input)? {
+            Some(Capsule::Datagram(payload)) => Ok(Some(payload)),
+            _ => Ok(None),
+        }
+    }
+
     fn read_chunk(
         decoder: &mut CapsuleDeframer,
         mut chunk: &[u8],
         payloads: &mut Vec<Vec<u8>>,
     ) -> io::Result<()> {
         while !chunk.is_empty() {
-            if let Some(payload) = decoder.read(&mut chunk)? {
+            if let Some(payload) = read(decoder, &mut chunk)? {
                 payloads.push(payload.to_vec());
             }
         }
@@ -242,10 +242,10 @@ mod tests {
                 let (mut prefix, mut rest) = encoded.split_at(header_split);
                 let mut decoder = CapsuleDeframer::default();
                 if !prefix.is_empty() {
-                    assert!(decoder.read(&mut prefix).unwrap().is_none());
+                    assert!(read(&mut decoder, &mut prefix).unwrap().is_none());
                     assert!(prefix.is_empty());
                 }
-                let payload = decoder.read(&mut rest).unwrap().unwrap();
+                let payload = read(&mut decoder, &mut rest).unwrap().unwrap();
                 assert_eq!(payload, b"udp");
                 assert_eq!(payload.as_ptr(), encoded[header_len + 1..].as_ptr());
                 assert!(rest.is_empty());
@@ -266,10 +266,10 @@ mod tests {
         }
         assert_eq!(payloads, [b"valid"]);
         decoder.finish().unwrap();
-        assert!(CapsuleDeframer::default().read(&mut &[0, 0][..]).is_err());
+        assert!(read(&mut CapsuleDeframer::default(), &mut &[0, 0][..]).is_err());
         for mut truncated in [&[0, 0x40][..], &[0, 3, 0, 42], &[0x25, 2, 42]] {
             let mut decoder = CapsuleDeframer::default();
-            assert!(decoder.read(&mut truncated).unwrap().is_none());
+            assert!(read(&mut decoder, &mut truncated).unwrap().is_none());
             assert!(decoder.finish().is_err());
         }
     }

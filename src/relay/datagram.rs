@@ -1,12 +1,18 @@
-use super::{connect_error, stream_error, DownloadStats, RelaySession, RequestSend, TunnelResult};
+use super::{
+    connect_error, message_error, stream_error, DownloadStats, RelaySession, RequestRecv,
+    RequestSend, TunnelResult,
+};
 use crate::{
     args::Substrate,
+    capsules::{Capsule, CapsuleDeframer},
     dgrams::{DatagramFlow, DatagramHeader},
 };
+use bytes::Buf;
 use futures_util::FutureExt;
 use h3::quic::StreamId;
 use http::{HeaderValue, Response};
 use std::{
+    future::Future,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
@@ -68,6 +74,41 @@ async fn use_capsules(
         return Err(DatagramsRequired);
     }
     Ok(!use_datagrams)
+}
+
+/// Where a datagram tunnel delivers what its client sends.
+pub trait CapsuleSink {
+    fn deliver(&mut self, capsule: Capsule<'_>) -> impl Future<Output = TunnelResult> + Send;
+}
+
+/// Feed `sink` until the client finishes the request stream. A QUIC DATAGRAM frame carries
+/// the same HTTP Datagram as a DATAGRAM capsule, so both arrive as [`Capsule::Datagram`].
+pub async fn from_client(
+    receive: &mut RequestRecv,
+    flow: &mut DatagramFlow,
+    mut capsules: CapsuleDeframer,
+    mut sink: impl CapsuleSink,
+) -> TunnelResult {
+    loop {
+        tokio::select! {
+            result = receive.recv_data() => {
+                let Some(mut data) = result.map_err(stream_error)? else {
+                    return capsules.finish().map_err(message_error);
+                };
+                while data.has_remaining() {
+                    let mut chunk = data.chunk();
+                    let len = chunk.len();
+                    while !chunk.is_empty() {
+                        if let Some(capsule) = capsules.read_capsule(&mut chunk).map_err(message_error)? {
+                            sink.deliver(capsule).await?;
+                        }
+                    }
+                    data.advance(len);
+                }
+            }
+            Some(payload) = flow.recv() => sink.deliver(Capsule::Datagram(&payload)).await?,
+        }
+    }
 }
 
 pub struct DatagramSender<'a> {

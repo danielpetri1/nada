@@ -81,7 +81,7 @@ fn heartbeat_interval() -> time::Interval {
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.validate_interfaces()?;
     let endpoint = socket::endpoint(&args, tls::server_config(&args)?)?;
-    tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
+    tracing::info!(address = %endpoint.local_addr()?, substrate = %args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
 
     let relay = Arc::new(RelayState {
         args,
@@ -283,7 +283,6 @@ async fn serve_request(
             return Ok(());
         }
     };
-    let connect_timeout = Duration::from_secs(relay.args.connect_timeout);
 
     let transport = |established_tunnels| datagram::Transport {
         connection: &connection,
@@ -298,7 +297,7 @@ async fn serve_request(
         result = async {
             match destination {
                 RequestTarget::Tcp(destination) => {
-                    tcp::forward(destination, connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
+                    tcp::forward(destination, relay.args.connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
                 }
                 RequestTarget::Udp(destination) => {
                     udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
@@ -354,6 +353,10 @@ async fn reply(
 
 fn connect_error(error: impl Into<Error>) -> (Code, Error) {
     (Code::H3_CONNECT_ERROR, error.into())
+}
+
+fn message_error(error: io::Error) -> (Code, Error) {
+    (Code::H3_MESSAGE_ERROR, error.into())
 }
 
 fn stream_error(error: StreamError) -> (Code, Error) {

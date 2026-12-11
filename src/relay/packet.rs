@@ -1,19 +1,17 @@
 use super::{
     connect_error,
-    datagram::{DatagramSender, Transport},
+    datagram::{from_client, CapsuleSink, DatagramSender, Transport},
     device::Device,
-    ip, reply, stream_error, RequestRecv, RequestSend, TunnelResult, TunnelStats,
+    ip, message_error, reply, stream_error, RequestRecv, RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
     args::{IpInterface, RelayArgs},
     capsules::{append_datagram_capsule, Capsule, CapsuleDeframer},
-    dgrams::{DatagramFlow, DatagramHeader},
-    Error,
+    dgrams::DatagramHeader,
 };
-use bytes::{Buf, Bytes, BytesMut};
-use h3::error::Code;
+use bytes::{Bytes, BytesMut};
 use http::StatusCode;
-use std::{io, net::IpAddr, time::Duration};
+use std::net::IpAddr;
 use tokio::sync::mpsc;
 
 // An ordinary IPv6 packet has a 40-byte header and up to 65535 payload bytes.
@@ -24,6 +22,8 @@ struct Link<'a> {
     device: Device,
     name: &'a str,
     peers: &'a [IpAddr],
+    /// Packet size that both the interface and a QUIC DATAGRAM must carry whole.
+    min_mtu: Option<usize>,
 }
 
 impl<'a> Link<'a> {
@@ -31,15 +31,14 @@ impl<'a> Link<'a> {
         let mut status = StatusCode::FORBIDDEN;
         for IpInterface { name, peers } in interfaces {
             status = StatusCode::SERVICE_UNAVAILABLE;
-            match Device::attach(
-                name,
-                peers.iter().any(IpAddr::is_ipv6).then_some(IPV6_MIN_MTU),
-            ) {
+            let min_mtu = peers.iter().any(IpAddr::is_ipv6).then_some(IPV6_MIN_MTU);
+            match Device::attach(name, min_mtu) {
                 Ok(device) => {
                     return Ok(Link {
                         device,
                         name,
                         peers,
+                        min_mtu,
                     })
                 }
                 Err(error) => tracing::debug!(name, %error, "Packet interface unavailable"),
@@ -80,16 +79,9 @@ pub async fn forward(
     };
     let stream_id = send.send_id();
     let header = DatagramHeader::new(stream_id);
-    let min_payload = if link.peers.iter().any(IpAddr::is_ipv6) {
-        IPV6_MIN_MTU
-    } else {
-        0
-    };
+    let min_datagram = header.len() + link.min_mtu.unwrap_or(0);
     let Ok(capsules) = transport
-        .use_capsules(
-            header.len() + min_payload,
-            Duration::from_secs(args.connect_timeout),
-        )
+        .use_capsules(min_datagram, args.connect_timeout)
         .await
     else {
         return reply(send, receive, StatusCode::FORBIDDEN, None)
@@ -106,12 +98,14 @@ pub async fn forward(
     let upload = from_client(
         receive,
         &mut transport.flow,
-        &link,
-        control,
-        &mut stats.upload_bytes,
+        CapsuleDeframer::new(MAX_PACKET, true),
+        Upload {
+            link: &link,
+            control,
+            bytes: &mut stats.upload_bytes,
+        },
     );
     let download = async {
-        let min_datagram = header.len() + min_payload;
         let mut sender = DatagramSender::new(
             transport.session,
             header,
@@ -137,7 +131,7 @@ pub async fn forward(
                         send.send_data(batch.split().freeze()).await.map_err(stream_error)?;
                         stats.download.bytes += len as u64;
                     } else {
-                        if min_payload != 0 && conn.max_datagram_size().is_none_or(|max| max < min_datagram) {
+                        if link.min_mtu.is_some() && conn.max_datagram_size().is_none_or(|max| max < min_datagram) {
                             return Err(connect_error("QUIC path can no longer carry the IPv6 minimum MTU"));
                         }
                         sender.send(conn, payload, &mut stats.download)?;
@@ -152,38 +146,22 @@ pub async fn forward(
     send.finish().await.map_err(stream_error)
 }
 
-async fn from_client(
-    receive: &mut RequestRecv,
-    flow: &mut DatagramFlow,
-    link: &Link<'_>,
+struct Upload<'a> {
+    link: &'a Link<'a>,
+    // Owned, so the channel closes once the client has finished uploading.
     control: mpsc::Sender<Bytes>,
-    bytes: &mut u64,
-) -> TunnelResult {
-    let mut decoder = CapsuleDeframer::new(MAX_PACKET, true);
-    let message_error = |e: io::Error| -> (Code, Error) { (Code::H3_MESSAGE_ERROR, e.into()) };
-    loop {
-        tokio::select! {
-            result = receive.recv_data() => {
-                let Some(mut data) = result.map_err(stream_error)? else {
-                    return decoder.finish().map_err(message_error);
-                };
-                while data.has_remaining() {
-                    let mut chunk = data.chunk();
-                    let len = chunk.len();
-                    while !chunk.is_empty() {
-                        match decoder.read_capsule(&mut chunk).map_err(message_error)? {
-                            Some(Capsule::Datagram(packet)) => link.inject(packet, bytes).await?,
-                            Some(Capsule::AddressRequest { kind, body }) => {
-                                let response = ip::address_reply(kind, body, link.peers).map_err(message_error)?;
-                                control.send(response).await.map_err(connect_error)?;
-                            }
-                            None => {}
-                        }
-                    }
-                    data.advance(len);
-                }
+    bytes: &'a mut u64,
+}
+
+impl CapsuleSink for Upload<'_> {
+    async fn deliver(&mut self, capsule: Capsule<'_>) -> TunnelResult {
+        match capsule {
+            Capsule::Datagram(packet) => self.link.inject(packet, self.bytes).await,
+            Capsule::AddressRequest { kind, body } => {
+                let response =
+                    ip::address_reply(kind, body, self.link.peers).map_err(message_error)?;
+                self.control.send(response).await.map_err(connect_error)
             }
-            Some(packet) = flow.recv() => link.inject(&packet, bytes).await?,
         }
     }
 }

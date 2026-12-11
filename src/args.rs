@@ -1,9 +1,11 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{builder::TypedValueParser, Parser, Subcommand, ValueEnum};
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 const DEFAULT_RELAY_ADDRESS: &str = "[::1]:443";
 
@@ -53,8 +55,8 @@ pub struct RelayArgs {
     pub substrate: Substrate,
 
     /// Timeout in seconds for peer settings, destination DNS, or establishing a TCP connection.
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
-    pub connect_timeout: u64,
+    #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..).map(Duration::from_secs))]
+    pub connect_timeout: Duration,
 
     /// Allowed destination ports. Repeat the flag or separate ports with commas. An empty value allows every port.
     #[arg(
@@ -168,6 +170,14 @@ pub enum Substrate {
     Unreliable,
 }
 
+impl fmt::Display for Substrate {
+    /// Print the value as it is spelled on the command line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = self.to_possible_value().expect("no variant is skipped");
+        f.write_str(value.get_name())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectPorts {
     All,
@@ -242,6 +252,27 @@ mod tests {
             assert_eq!(
                 parse_relay(&["--substrate", value]).unwrap().substrate,
                 substrate
+            );
+            assert_eq!(substrate.to_string(), value);
+        }
+    }
+
+    #[test]
+    fn connect_timeout_is_a_positive_number_of_seconds() {
+        assert_eq!(
+            parse_relay(&[]).unwrap().connect_timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_relay(&["--connect-timeout", "3"])
+                .unwrap()
+                .connect_timeout,
+            Duration::from_secs(3)
+        );
+        for value in ["0", "-1", "1.5", "1s"] {
+            assert!(
+                parse_relay(&["--connect-timeout", value]).is_err(),
+                "{value}"
             );
         }
     }
