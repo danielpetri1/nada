@@ -3,8 +3,9 @@
 export RELAY_PORT="443"
 export RELAY_ADDRESS="[::1]:${RELAY_PORT}"
 export RELAY_CONNECT_PORTS="53,80,443"
-# Optional Linux CONNECT-IP tunnel interfaces
-# export RELAY_CONNECT_IP="nada-ip0=192.0.2.2+2001:db8:42::2"
 export RELAY_CERT="certs/relay-cert.pem"
 export RELAY_KEY="certs/relay-key.pem"
 export TLS_CURVES_LIST="X25519MLKEM768:SecP256r1MLKEM768"
+
+# Optional Linux CONNECT-IP tunnel interfaces
+# export RELAY_CONNECT_IP="nada-ip0=192.0.2.18+2001:db8:18::2"
