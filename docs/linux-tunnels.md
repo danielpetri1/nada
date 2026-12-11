@@ -1,89 +1,92 @@
 # IP tunnels on Linux
 
-Give Nada one persistent, single-queue TUN per concurrent IP tunnel.
-Each interface must be up, use plain packets (no PI or virtio header), and belong to the relay’s operating-system user.
-With no TUN configured, Nada serves TCP and UDP only.
+## Remote access VPN
 
-For example, prepare a dual-stack point-to-point link owned by the account that will run Nada.
+The full-tunnel example in [RFC 9484, Section 8.1](https://www.rfc-editor.org/rfc/rfc9484.html#section-8.1) assigns
+`192.0.2.11` and advertises `0.0.0.0/0`. This walkthrough uses `2001:db8:18::11` as the IPv6 client address. The relay
+advertises the address range covered by `::/0`. The client setup adds a host route to the test target.
 
-```sh
-sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
-sudo ip link set dev nada-ip0 up
-sudo ip addr add 192.0.2.1 peer 192.0.2.18/32 dev nada-ip0
-sudo ip -6 addr add 2001:db8:18::1/128 dev nada-ip0
-sudo ip -6 route add 2001:db8:18::2/128 dev nada-ip0
-nada relay --connect-ip 'nada-ip0=192.0.2.18+2001:db8:18::2'
-```
+Site-to-site VPNs are not  supported yet.
 
-For IPv6-only service, use `--connect-ip nada-ip0=2001:db8:18::2`. For IPv4-only service, supply just the IPv4 peer.
-Repeat `--connect-ip` for additional interfaces, or set comma-separated entries in `RELAY_CONNECT_IP`.
-Each session holds its interface until it closes. An occupied pool returns HTTP 503.
+Nada's CONNECT-IP relies on Linux TUN interfaces created in advance. Each TUN serves one IP tunnel at a time.
 
-CONNECT-IP accepts full-tunnel requests at `/.well-known/masque/ip/*/*/` and the prototype’s `/.well-known/masque/ip`.
-It answers RFC 9484 address requests with the configured host addresses and advertises a default route for each configured family. It also recognizes the prototype’s draft capsule types and replies in the requested family.
-The relay checks each incoming packet’s source against those addresses. Linux handles the routing and firewall policy.
-For IPv6, configure a TUN MTU of at least 1280 bytes. In `auto` mode, Nada selects capsules if the negotiated QUIC DATAGRAM payload cannot carry a 1280-byte IP packet. In `unreliable` mode, that tunnel is refused.
+`--connect-ip "TUN=ADDRESS"` entries name the TUN device and the address used by the client.
 
-The `--connect-port` allowlist applies to TCP and CONNECT-UDP destinations. Access to networks behind a TUN follows the host’s routing and firewall configuration.
-
-## Test with IPv6 ping across three nodes
-
-Use the client–relay–proxy topology below. Nada terminates CONNECT-IP on the relay, and the proxy node answers the ping using its normal IPv6 stack.
+### TUN configuration
 
 ```text
-Client TUN                 Nada relay                        Proxy
-2001:db8:18::2/128 ─ HTTP/3 ─ nada-ip0 ─ IPv6 forwarding ─ 2001:db8:18:2::2
+client ───── (2001:db8:18:1::1) relay.example (2001:db8:18:2::1) ───── (2001:db8:18:2::2) target
+
+nada-client0 (2001:db8:18::11) ═══ CONNECT-IP tunnel ═══ (2001:db8:18::1) nada-ip0
 ```
-
-This example assumes the physical links are already configured. On the client-facing link, `relay.example` resolves to `2001:db8:18:1::1` and matches the relay’s TLS certificate. On the relay–proxy link, the relay uses `2001:db8:18:2::1/64` and the proxy uses `2001:db8:18:2::2/64`. Allow UDP port 4433 to the relay and ICMPv6 between the tunnel and proxy.
-
-### Relay
-
-Create the TUN as the user who will run Nada, enable IPv6 forwarding, and start the relay. The return route sends replies for the client into the TUN.
-
-```sh
-sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
-sudo ip link set dev nada-ip0 mtu 1280 up
-sudo ip -6 addr add 2001:db8:18::1/128 dev nada-ip0
-sudo ip -6 route replace 2001:db8:18::2/128 dev nada-ip0
-sudo sysctl -w net.ipv6.conf.all.forwarding=1
-
-nada relay --listen '[2001:db8:18:1::1]:4433' \
-    --cert certs/relay-cert.pem --key certs/relay-key.pem \
-    --substrate reliable --connect-ip 'nada-ip0=2001:db8:18::2'
-```
-
-### Proxy
-
-Route replies for the client’s tunnel address back through the relay.
-
-```sh
-sudo ip -6 route replace 2001:db8:18::2/128 via 2001:db8:18:2::1
-```
+At run time the client asks for `2001:db8:18::11`, and the relay confirms it.
 
 ### Client
 
-Create the client’s TUN as the user who will run `nada-client` from `nada-h3`. Give it the tunnel address and route the proxy through it. Then open the tunnel, trusting the CA that issued the relay’s certificate.
-
 ```sh
+# Create the TUN, bring it up, and give it the client's end of the tunnel.
 sudo ip tuntap add dev nada-client0 mode tun user "$(id -un)"
 sudo ip link set dev nada-client0 mtu 1280 up
-sudo ip -6 addr add 2001:db8:18::2/128 dev nada-client0
-sudo ip -6 route replace 2001:db8:18:2::2/128 dev nada-client0
 
-RUST_LOG=info nada-client --bind '[::]:0' --relay '[2001:db8:18:1::1]:4433' \
-    --relay-name relay.example --relay-ca certs/relay-ca.pem \
-    --tunnel-tls-group X25519MLKEM768 \
-    --substrate reliable --connect-ip 'nada-client0=2001:db8:18::2'
+# The client's end of the tunnel is the address that the relay assigns
+sudo ip -6 addr add 2001:db8:18::11/128 dev nada-client0
+
+# Send packets destined to the target into the tunnel
+sudo ip -6 route replace 2001:db8:18:2::2/128 dev nada-client0
 ```
 
-The client sends CONNECT-IP to `https://relay.example:4433/.well-known/masque/ip/%2A/%2A/` and requests `2001:db8:18::2/128`. With `--substrate reliable` it sends DATAGRAM capsules, matching the relay. It logs `CONNECT-IP tunnel established` once the relay has assigned the address, and holds the tunnel open until interrupted.
+The client logs `CONNECT-IP tunnel established` once the relay has assigned the address, and keeps the tunnel open
+until interrupted.
 
-From a second shell, check the selected route and ping the proxy.
+### Relay
 
 ```sh
+# Create the TUN and let the user who will run Nada attach to it.
+sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
+# Bring it up. A tunnel with an IPv6 address needs an MTU of at least 1280 bytes.
+sudo ip link set dev nada-ip0 mtu 1280 up
+# The relay's end of the tunnel.
+sudo ip -6 addr add 2001:db8:18::1/128 dev nada-ip0
+# Send packets for the client's tunnel address into the TUN, where Nada reads them.
+sudo ip -6 route replace 2001:db8:18::11/128 dev nada-ip0
+# Forward IPv6 between the TUN and the target-facing link.
+sudo sysctl -w net.ipv6.conf.all.forwarding=1
+
+# Listen on the client-facing link and assign 2001:db8:18::11 to the client that gets nada-ip0.
+# "reliable" carries tunnel packets on the request stream, whatever the path MTU.
+nada relay --listen '[2001:db8:18:1::1]:4433' \
+    --cert certs/relay-cert.pem --key certs/relay-key.pem \
+    --substrate reliable --connect-ip 'nada-ip0=2001:db8:18::11'
+```
+
+### Target
+
+```sh
+# Reach the client's tunnel address through the relay.
+sudo ip -6 route replace 2001:db8:18::11/128 via 2001:db8:18:2::1
+```
+
+### Ping
+
+Run these on the client, in a second shell.
+
+```sh
+# Expect "dev nada-client0" and "src 2001:db8:18::11".
 ip -6 route get 2001:db8:18:2::2
+
+# Expect three replies from 2001:db8:18:2::2.
 ping -6 -c 3 -I nada-client0 2001:db8:18:2::2
 ```
 
-The route should show `dev nada-client0` and `src 2001:db8:18::2`. Three echo replies from `2001:db8:18:2::2` verify forwarding in both directions.
+Each echo request leaves the client with source `2001:db8:18::11`, crosses the tunnel inside the HTTP/3 connection,
+and reaches the target with the same source. The reply follows the target’s route back to the relay and into the tunnel.
+
+## More tunnels
+
+Repeat `--connect-ip` with another TUN and address for each additional concurrent tunnel, or set `RELAY_CONNECT_IP` to
+a comma-separated list.
+
+## Protocol details
+
+Nada accepts full-tunnel requests at `/.well-known/masque/ip/*/*/` and at `/.well-known/masque/ip`.
+It rejects a request for a specific target or IP protocol with HTTP 400.
