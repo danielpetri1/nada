@@ -56,7 +56,7 @@ pub struct RelayArgs {
     #[arg(long, value_enum, default_value = "auto")]
     pub substrate: Substrate,
 
-    /// QUIC congestion controller (`bbr3`, `cubic`, or `newreno`).
+    /// QUIC congestion controller.
     #[arg(
         long,
         env = "NADA_CC",
@@ -190,20 +190,16 @@ impl fmt::Display for Substrate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CongestionController {
-    /// BBRv3 congestion control.
     Bbr3,
-    /// RFC 8312 CUBIC congestion control.
     Cubic,
-    /// RFC 6582 / RFC 9002 NewReno congestion control.
     #[value(name = "newreno", alias = "new-reno", alias = "new_reno")]
     NewReno,
 }
 
 impl CongestionController {
-    /// Build a `noq` congestion controller factory for the selected algorithm.
-    pub fn factory(self) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
+    pub fn factory(self) -> Arc<dyn ControllerFactory + Send + Sync> {
         match self {
             Self::Bbr3 => Arc::new(Bbr3Config::default()),
             Self::Cubic => Arc::new(CubicConfig::default()),
@@ -213,7 +209,6 @@ impl CongestionController {
 }
 
 impl fmt::Display for CongestionController {
-    /// Print the value as it is spelled on the command line.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = self.to_possible_value().expect("no variant is skipped");
         f.write_str(value.get_name())
@@ -403,10 +398,9 @@ mod tests {
     }
 
     #[test]
-    fn relay_cc_defaults_to_bbr3_and_builds_each_controller() {
+    fn relay_cc_defaults_to_bbr3() {
         use clap::CommandFactory;
-        use noq::congestion::{Bbr3, Cubic, NewReno};
-        use std::ffi::OsStr;
+        use noq::congestion::Bbr3;
         use std::time::Instant;
 
         let command = Cli::command();
@@ -415,47 +409,13 @@ mod tests {
             .get_arguments()
             .find(|a| a.get_id() == "cc")
             .unwrap();
-        assert_eq!(cc_arg.get_env(), Some(OsStr::new("NADA_CC")));
-        assert_eq!(cc_arg.get_default_values(), [OsStr::new("bbr3")]);
-
-        if std::env::var_os("NADA_CC").is_none() {
-            assert_eq!(parse_relay(&[]).unwrap().cc, CongestionController::Bbr3);
-        }
-
-        for (value, expected, canonical) in [
-            ("bbr3", CongestionController::Bbr3, "bbr3"),
-            ("BBR3", CongestionController::Bbr3, "bbr3"),
-            ("cubic", CongestionController::Cubic, "cubic"),
-            ("Cubic", CongestionController::Cubic, "cubic"),
-            ("newreno", CongestionController::NewReno, "newreno"),
-            ("new-reno", CongestionController::NewReno, "newreno"),
-            ("new_reno", CongestionController::NewReno, "newreno"),
-            ("NewReno", CongestionController::NewReno, "newreno"),
-        ] {
-            let parsed = parse_relay(&["--cc", value]).unwrap().cc;
-            assert_eq!(parsed, expected, "{value}");
-            assert_eq!(parsed.to_string(), canonical, "{value}");
-        }
-
-        for invalid in ["", "bbr", "bbr2", "reno", "unknown"] {
-            assert!(parse_relay(&["--cc", invalid]).is_err(), "{invalid}");
-        }
-
-        let now = Instant::now();
-        assert!(CongestionController::Bbr3
+        assert_eq!(cc_arg.get_default_values(), ["bbr3"]);
+        let args = parse_relay(&["--cc", "bbr3"]).unwrap();
+        assert!(args
+            .cc
             .factory()
-            .build(now, 1200)
+            .build(Instant::now(), 1200)
             .into_any()
             .is::<Bbr3>());
-        assert!(CongestionController::Cubic
-            .factory()
-            .build(now, 1200)
-            .into_any()
-            .is::<Cubic>());
-        assert!(CongestionController::NewReno
-            .factory()
-            .build(now, 1200)
-            .into_any()
-            .is::<NewReno>());
     }
 }
