@@ -33,13 +33,13 @@ pub struct DatagramsRequired;
 impl Transport<'_> {
     pub async fn use_capsules(
         &mut self,
-        required_size: usize,
+        required_size: Option<usize>,
         wait: Duration,
     ) -> Result<bool, DatagramsRequired> {
         let available = self
             .connection
             .max_datagram_size()
-            .is_some_and(|size| size >= required_size);
+            .is_some_and(|size| required_size.is_none_or(|required| size >= required));
         use_capsules(self.substrate, available, &mut self.settings, wait).await
     }
 

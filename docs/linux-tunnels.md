@@ -43,13 +43,17 @@ until interrupted.
 ```sh
 # Create the TUN and let the user who will run Nada attach to it.
 sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
-# Bring it up. A tunnel with an IPv6 address needs an MTU of at least 1280 bytes.
+
+# Bring the TUN interface up
 sudo ip link set dev nada-ip0 mtu 1280 up
-# The relay's end of the tunnel.
+
+# Configure the relay's end of the tunnel
 sudo ip -6 addr add 2001:db8:18::1/128 dev nada-ip0
-# Send packets for the client's tunnel address into the TUN, where Nada reads them.
+
+# Send packets for the client's tunnel address into the TUN, where Nada reads them
 sudo ip -6 route replace 2001:db8:18::11/128 dev nada-ip0
-# Forward IPv6 between the TUN and the target-facing link.
+
+# Forward IPv6 between the TUN and the target-facing link
 sudo sysctl -w net.ipv6.conf.all.forwarding=1
 
 # Listen on the client-facing link and assign 2001:db8:18::11 to the client that gets nada-ip0.
@@ -78,8 +82,8 @@ ip -6 route get 2001:db8:18:2::2
 ping -6 -c 3 -I nada-client0 2001:db8:18:2::2
 ```
 
-Each echo request leaves the client with source `2001:db8:18::11`, crosses the tunnel inside the HTTP/3 connection,
-and reaches the target with the same source. The reply follows the target’s route back to the relay and into the tunnel.
+Echo requests leave the client with source `2001:db8:18::11`, cross the tunnel inside the HTTP/3 connection,
+and reach the target with the same source IP. Replies follows the target’s route back to the relay and into the tunnel.
 
 ## More tunnels
 
@@ -87,6 +91,10 @@ Repeat `--connect-ip` with another TUN and address for each additional concurren
 a comma-separated list.
 
 ## Protocol details
+
+`--substrate auto` selects QUIC DATAGRAM frames when negotiated and DATAGRAM capsules otherwise. The choice holds for each
+tunnel direction. For IPv6, a datagram path must carry a 1280-byte IP packet. Individual packets that exceed the datagram
+limit are dropped.
 
 Nada accepts full-tunnel requests at `/.well-known/masque/ip/*/*/` and at `/.well-known/masque/ip`.
 It rejects a request for a specific target or IP protocol with HTTP 400.

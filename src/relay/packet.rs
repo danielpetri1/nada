@@ -12,7 +12,10 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use http::StatusCode;
 use std::net::IpAddr;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout_at, Duration, Instant},
+};
 
 // An ordinary IPv6 packet has a 40-byte header and up to 65535 payload bytes.
 const MAX_PACKET: usize = 40 + u16::MAX as usize;
@@ -79,17 +82,32 @@ pub async fn forward(
     };
     let stream_id = send.send_id();
     let header = DatagramHeader::new(stream_id);
-    let min_datagram = header.len() + link.min_mtu.unwrap_or(0);
-    let Ok(capsules) = transport
-        .use_capsules(min_datagram, args.connect_timeout)
-        .await
-    else {
+    let min_datagram = link.min_mtu.map(|mtu| header.len() + mtu);
+    let deadline = Instant::now() + args.connect_timeout;
+    let Ok(capsules) = transport.use_capsules(None, args.connect_timeout).await else {
         return reply(send, receive, StatusCode::FORBIDDEN, None)
             .await
             .map_err(stream_error);
     };
-    transport.accept(send).await?;
     let conn = transport.connection;
+    if let Some(min_datagram) = min_datagram.filter(|_| !capsules) {
+        // QUIC can still be probing for a usable path MTU after negotiation.
+        let mtu_ready = async {
+            while conn
+                .max_datagram_size()
+                .is_none_or(|max| max < min_datagram)
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if timeout_at(deadline, mtu_ready).await.is_err() {
+            tracing::debug!(%stream_id, "QUIC path cannot carry the IPv6 minimum MTU");
+            return reply(send, receive, StatusCode::FORBIDDEN, None)
+                .await
+                .map_err(stream_error);
+        }
+    }
+    transport.accept(send).await?;
     let id = conn.stable_id();
     tracing::debug!(id, %stream_id, interface = link.name, peers = ?link.peers, reliable = capsules, "IP tunnel established");
     let mut stats = TunnelStats::new(id, stream_id);
@@ -131,7 +149,7 @@ pub async fn forward(
                         send.send_data(batch.split().freeze()).await.map_err(stream_error)?;
                         stats.download.bytes += len as u64;
                     } else {
-                        if link.min_mtu.is_some() && conn.max_datagram_size().is_none_or(|max| max < min_datagram) {
+                        if min_datagram.is_some_and(|min| conn.max_datagram_size().is_none_or(|max| max < min)) {
                             return Err(connect_error("QUIC path can no longer carry the IPv6 minimum MTU"));
                         }
                         sender.send(conn, payload, &mut stats.download)?;

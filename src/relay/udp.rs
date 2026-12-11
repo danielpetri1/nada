@@ -33,7 +33,7 @@ pub async fn forward(
     let header = DatagramHeader::new(stream_id);
     let mode = async {
         transport
-            .use_capsules(header.len(), args.connect_timeout)
+            .use_capsules(Some(header.len()), args.connect_timeout)
             .await
             .map_err(|_| SetupError::DatagramsRequired)
     };
