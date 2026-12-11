@@ -27,6 +27,11 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_ADDRESS", value_name = "ADDRESS", default_value = DEFAULT_RELAY_ADDRESS)]
     pub listen: SocketAddr,
 
+    /// Minimum UDP receive buffer request in bytes for the endpoint and each CONNECT-UDP socket.
+    /// Use 0 to keep the system default. Linux caps the request at net.core.rmem_max.
+    #[arg(long, env = "RELAY_UDP_RECV_BUFFER", value_name = "BYTES", default_value_t = 8 * 1024 * 1024, value_parser = clap::value_parser!(u32).range(..=i32::MAX as i64))]
+    pub udp_recv_buffer: u32,
+
     /// Negotiate QUIC multipath with one primary path and extra paths for failover.
     #[arg(long)]
     pub multipath: bool,

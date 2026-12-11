@@ -2,6 +2,8 @@ mod datagram;
 mod device;
 mod ip;
 mod packet;
+mod socket;
+mod stats;
 mod tcp;
 mod udp;
 
@@ -25,7 +27,7 @@ use h3::{
     ConnectionState,
 };
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
-use noq::{Endpoint, PathEvent, PathId, PathStatus, VarInt};
+use noq::{Endpoint, VarInt};
 use std::{
     borrow::Cow,
     future::{pending, poll_fn},
@@ -59,9 +61,26 @@ struct RelayState {
     datagram_drops: DatagramDrops,
 }
 
+struct RelaySession {
+    id: usize,
+    peer: SocketAddr,
+    relay: Arc<RelayState>,
+    router: DatagramRouter,
+    send_buffer_drops: AtomicU64,
+}
+
+fn heartbeat_interval() -> time::Interval {
+    let mut interval = time::interval_at(
+        time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    interval
+}
+
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.validate_interfaces()?;
-    let endpoint = Endpoint::server(tls::server_config(&args)?, args.listen)?;
+    let endpoint = socket::endpoint(&args, tls::server_config(&args)?)?;
     tracing::info!(address = %endpoint.local_addr()?, substrate = ?args.substrate, multipath = args.multipath, "HTTP/3 relay listening");
 
     let relay = Arc::new(RelayState {
@@ -73,11 +92,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
         datagram_drops: DatagramDrops::default(),
     });
     log_heartbeat(&endpoint, &relay);
-    let mut heartbeat = time::interval_at(
-        time::Instant::now() + HEARTBEAT_INTERVAL,
-        HEARTBEAT_INTERVAL,
-    );
-    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut heartbeat = heartbeat_interval();
     let mut connections = JoinSet::new();
     let mut stopped = pin!(crate::stopped());
     loop {
@@ -109,7 +124,11 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
 
     endpoint.close(h3_code(Code::H3_NO_ERROR), b"Relay shutting down");
     endpoint.wait_idle().await;
-    connections.shutdown().await;
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(%error, "Connection task failed");
+        }
+    }
     log_heartbeat(&endpoint, &relay);
     Ok(())
 }
@@ -121,6 +140,7 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
         tcp_tunnels = relay.tcp_tunnels.load(Relaxed),
         udp_tunnels = relay.udp_tunnels.load(Relaxed),
         ip_tunnels = relay.ip_tunnels.load(Relaxed),
+        datagram_drops_send_buffer_full = relay.datagram_drops.send_buffer_full.load(Relaxed),
         datagram_drops_no_route = relay.datagram_drops.no_route.load(Relaxed),
         datagram_drops_queue_full = relay.datagram_drops.queue_full.load(Relaxed),
         datagram_drops_invalid_context = relay.datagram_drops.invalid_context.load(Relaxed),
@@ -130,7 +150,28 @@ fn log_heartbeat(endpoint: &Endpoint, relay: &RelayState) {
 async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> Result<(), Error> {
     let peer = incoming.remote_address();
     let connection = incoming.await?;
-    let mut path_events = connection.path_events();
+    let id = connection.stable_id();
+    let session = Arc::new(RelaySession {
+        id,
+        peer,
+        relay,
+        router: DatagramRouter::new(id),
+        send_buffer_drops: AtomicU64::default(),
+    });
+    let mut paths = stats::Paths::new(&connection);
+    let result = serve_connection(&connection, &session, &mut paths).await;
+    let closed = connection.on_closed();
+    drop(connection);
+    let closed = closed.await;
+    paths.log_closed(&closed, &session);
+    result
+}
+
+async fn serve_connection(
+    connection: &noq::Connection,
+    session: &Arc<RelaySession>,
+    paths: &mut stats::Paths,
+) -> Result<(), Error> {
     let multipath = connection.is_multipath_enabled();
     let mut http = server::builder()
         .enable_extended_connect(true)
@@ -139,35 +180,21 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
         .build(h3_noq::Connection::new(connection.clone()))
         .await?;
 
-    let id = connection.stable_id();
-    relay.h3_connections.fetch_add(1, Relaxed);
-    tracing::debug!(id, %peer, multipath, "HTTP/3 connection accepted");
-    let router = DatagramRouter::new(id);
+    let id = session.id;
+    session.relay.h3_connections.fetch_add(1, Relaxed);
+    tracing::debug!(id, peer = %session.peer, multipath, "HTTP/3 connection accepted");
+    let mut heartbeat = heartbeat_interval();
     let (settings_send, mut settings) = watch::channel(None);
     let mut peer_datagrams = None;
     let mut datagrams = [const { Bytes::new() }; DATAGRAM_READ_BATCH];
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
-            Some(event) = path_events.next(), if multipath => {
-                match event {
-                    // noq schedules by local status, independently of the peer's status.
-                    Ok(PathEvent::Established { id: path_id, .. }) if path_id != PathId::ZERO => {
-                        if let Some(path) = connection.path(path_id) {
-                            // Keep extra paths alive while the primary is being declared lost.
-                            let _ = path.set_max_idle_timeout(Some(EXTRA_PATH_IDLE_TIMEOUT));
-                            match path.set_status(PathStatus::Backup) {
-                                Ok(_) => tracing::debug!(id, %path_id, "QUIC extra path established"),
-                                Err(error) => tracing::debug!(id, %path_id, %error, "Could not set QUIC extra path status"),
-                            }
-                        }
-                    }
-                    Ok(PathEvent::Abandoned { id: path_id, reason, .. }) => {
-                        tracing::debug!(id, %path_id, ?reason, "QUIC path abandoned");
-                    }
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(id, %error, "Missed QUIC path events"),
-                }
+            Some(event) = paths.events.next(), if multipath => {
+                paths.handle(connection, event);
+            }
+            _ = heartbeat.tick() => {
+                paths.log_active(connection, session);
             }
             accepted = accept_request(&mut http, &settings_send) => {
                 let Some((resolver, control)) = accepted? else {
@@ -175,13 +202,12 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
                     return Ok(());
                 };
                 let stream_id = resolver.frame_stream.id();
-                let relay = relay.clone();
+                let session = session.clone();
                 let connection = connection.clone();
-                let router = router.clone();
                 let settings = settings.clone();
                 requests.spawn(async move {
                     if let Err(error) =
-                        serve_request(resolver, control, &relay, connection, router, settings).await
+                        serve_request(resolver, control, &session, connection, settings).await
                     {
                         tracing::debug!(id, stream_id = %stream_id, %error, "Tunnel ended");
                     }
@@ -192,9 +218,9 @@ async fn accept_connection(incoming: noq::Incoming, relay: Arc<RelayState>) -> R
             }
             received = connection.read_many_datagrams(&mut datagrams), if peer_datagrams == Some(true) => {
                 let count = received?;
-                if let Err(error) = router.route(
+                if let Err(error) = session.router.route(
                     datagrams[..count].iter_mut().map(std::mem::take),
-                    &relay.datagram_drops,
+                    &session.relay.datagram_drops,
                 ) {
                     connection.close(h3_code(Code::H3_DATAGRAM_ERROR), b"Invalid HTTP Datagram");
                     return Err(h3::error::internal_error::ErrorOrigin::from(error).into());
@@ -239,11 +265,11 @@ async fn accept_request(
 async fn serve_request(
     resolver: Resolver,
     control: RequestControl,
-    relay: &RelayState,
+    session: &RelaySession,
     connection: noq::Connection,
-    router: DatagramRouter,
     settings: watch::Receiver<Option<bool>>,
 ) -> Result<(), Error> {
+    let relay = &session.relay;
     let (request, stream) = resolver.resolve_request().await?;
     let stream_id = stream.id();
     let id = connection.stable_id();
@@ -261,8 +287,9 @@ async fn serve_request(
 
     let transport = |established_tunnels| datagram::Transport {
         connection: &connection,
+        session,
         settings,
-        flow: router.register(stream_id),
+        flow: session.router.register(stream_id),
         substrate: relay.args.substrate,
         established_tunnels,
     };
@@ -274,7 +301,7 @@ async fn serve_request(
                     tcp::forward(destination, connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
                 }
                 RequestTarget::Udp(destination) => {
-                    udp::forward(destination, connect_timeout, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
+                    udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
                 }
                 RequestTarget::Ip => {
                     packet::forward(&relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await

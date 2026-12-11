@@ -69,6 +69,7 @@ struct Route {
 
 #[derive(Default)]
 pub struct DatagramDrops {
+    pub send_buffer_full: AtomicU64,
     pub no_route: AtomicU64,
     pub queue_full: AtomicU64,
     pub invalid_context: AtomicU64,

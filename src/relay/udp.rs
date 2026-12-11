@@ -4,6 +4,7 @@ use super::{
     RequestSend, TunnelResult, TunnelStats,
 };
 use crate::{
+    args::RelayArgs,
     capsules::{append_datagram_capsule, CapsuleDeframer},
     dgrams::{self, DatagramFlow, DatagramHeader},
     Error,
@@ -23,7 +24,7 @@ const CAPSULE_BATCH_PACKETS: usize = 32;
 
 pub async fn forward(
     destination: Destination,
-    connect_timeout: Duration,
+    args: &RelayArgs,
     send: &mut RequestSend,
     receive: &mut RequestRecv,
     mut transport: Transport<'_>,
@@ -31,6 +32,7 @@ pub async fn forward(
     let id = transport.connection.stable_id();
     let stream_id = send.send_id();
     let header = DatagramHeader::new(stream_id);
+    let connect_timeout = Duration::from_secs(args.connect_timeout);
     let mode = async {
         transport
             .use_capsules(header.len(), connect_timeout)
@@ -39,7 +41,7 @@ pub async fn forward(
     };
     let (send_capsules, socket) = match tokio::try_join!(
         mode,
-        connect_target(&destination, connect_timeout)
+        connect_target(&destination, connect_timeout, args.udp_recv_buffer)
     ) {
         Ok(setup) => setup,
         Err(error) => {
@@ -102,6 +104,7 @@ pub async fn forward(
                     &socket,
                     transport.connection,
                     DatagramSender::new(
+                        transport.session,
                         header,
                         stream_id,
                         max_datagram_size,
@@ -199,7 +202,7 @@ async fn from_target_capsules(
 async fn from_target_datagrams(
     socket: &UdpSocket,
     connection: &noq::Connection,
-    mut datagrams: DatagramSender,
+    mut datagrams: DatagramSender<'_>,
     stats: &mut DownloadStats,
 ) -> TunnelResult {
     let mut buffer = Vec::with_capacity(UDP_READ_SIZE);
@@ -225,10 +228,11 @@ enum SetupError {
 async fn connect_target(
     destination: &Destination,
     connect_timeout: Duration,
+    recv_buffer: u32,
 ) -> Result<UdpSocket, SetupError> {
     let (first, remaining) = match destination {
         Destination::Address(address) => {
-            return open_target_socket(*address)
+            return open_target_socket(*address, recv_buffer)
                 .await
                 .map_err(SetupError::Socket);
         }
@@ -239,23 +243,26 @@ async fn connect_target(
                 .map_err(SetupError::Dns)?
         }
     };
-    let mut result = open_target_socket(first).await;
+    let mut result = open_target_socket(first, recv_buffer).await;
     for address in remaining {
         if result.is_ok() {
             break;
         }
-        result = open_target_socket(address).await;
+        result = open_target_socket(address, recv_buffer).await;
     }
     result.map_err(SetupError::Socket)
 }
 
-async fn open_target_socket(target: SocketAddr) -> io::Result<UdpSocket> {
+async fn open_target_socket(target: SocketAddr, recv_buffer: u32) -> io::Result<UdpSocket> {
     let bind = if target.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind).await?;
+    let effective =
+        super::socket::configure_recv_buffer(&socket2::SockRef::from(&socket), recv_buffer)?;
+    tracing::debug!(%target, requested_bytes = recv_buffer, effective_bytes = effective, "Tunnel SO_RCVBUF");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     set_dont_fragment(&socket, target)?;
     socket.connect(target).await?;

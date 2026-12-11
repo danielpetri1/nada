@@ -1,8 +1,9 @@
-use super::{connect_error, stream_error, DownloadStats, RequestSend, TunnelResult};
+use super::{connect_error, stream_error, DownloadStats, RelaySession, RequestSend, TunnelResult};
 use crate::{
     args::Substrate,
     dgrams::{DatagramFlow, DatagramHeader},
 };
+use futures_util::FutureExt;
 use h3::quic::StreamId;
 use http::{HeaderValue, Response};
 use std::{
@@ -13,6 +14,7 @@ use tokio::{sync::watch, time::timeout};
 
 pub struct Transport<'a> {
     pub connection: &'a noq::Connection,
+    pub session: &'a RelaySession,
     pub settings: watch::Receiver<Option<bool>>,
     pub flow: DatagramFlow,
     pub substrate: Substrate,
@@ -68,21 +70,24 @@ async fn use_capsules(
     Ok(!use_datagrams)
 }
 
-pub struct DatagramSender {
+pub struct DatagramSender<'a> {
+    session: &'a RelaySession,
     header: DatagramHeader,
     stream_id: StreamId,
     max_size: Option<usize>,
     max_payload: usize,
 }
 
-impl DatagramSender {
+impl<'a> DatagramSender<'a> {
     pub fn new(
+        session: &'a RelaySession,
         header: DatagramHeader,
         stream_id: StreamId,
         max_size: Option<usize>,
         max_payload: usize,
     ) -> Self {
         Self {
+            session,
             header,
             stream_id,
             max_size,
@@ -104,16 +109,30 @@ impl DatagramSender {
             self.max_size = connection.max_datagram_size();
         }
         if payload_bytes <= self.max_payload && self.max_size.is_none_or(|max| size <= max) {
-            match connection.send_datagram(self.header.encode(payload)) {
-                Ok(()) => {
+            // Poll once: a pending send means the queue was full under noq's connection lock.
+            // Drop this reply immediately so an accepted send cannot silently evict older ones.
+            match connection
+                .send_datagram_wait(self.header.encode(payload))
+                .now_or_never()
+            {
+                Some(Ok(())) => {
                     stats.bytes += payload_bytes as u64;
                     return Ok(());
                 }
-                Err(noq::SendDatagramError::TooLarge) => {
+                None => {
+                    self.session.send_buffer_drops.fetch_add(1, Relaxed);
+                    self.session
+                        .relay
+                        .datagram_drops
+                        .send_buffer_full
+                        .fetch_add(1, Relaxed);
+                    return Ok(());
+                }
+                Some(Err(noq::SendDatagramError::TooLarge)) => {
                     // Noq can reject a send if the live limit fell since the last check.
                     self.max_size = connection.max_datagram_size();
                 }
-                Err(error) => return Err(connect_error(error)),
+                Some(Err(error)) => return Err(connect_error(error)),
             }
         }
 

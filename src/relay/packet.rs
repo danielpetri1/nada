@@ -112,8 +112,13 @@ pub async fn forward(
     );
     let download = async {
         let min_datagram = header.len() + min_payload;
-        let mut sender =
-            DatagramSender::new(header, stream_id, conn.max_datagram_size(), MAX_PACKET);
+        let mut sender = DatagramSender::new(
+            transport.session,
+            header,
+            stream_id,
+            conn.max_datagram_size(),
+            MAX_PACKET,
+        );
         let mut packet = vec![0; MAX_PACKET + 1];
         let mut batch = BytesMut::new();
         loop {

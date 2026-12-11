@@ -2,6 +2,8 @@
 
 export RELAY_PORT="443"
 export RELAY_ADDRESS="[::1]:${RELAY_PORT}"
+# Optional SO_RCVBUF request in bytes (0 inherits the host default)
+# export RELAY_UDP_RECV_BUFFER=8388608
 export RELAY_CONNECT_PORTS="53,80,443"
 export RELAY_CERT="certs/relay-cert.pem"
 export RELAY_KEY="certs/relay-key.pem"

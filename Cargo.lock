@@ -649,6 +649,7 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "sfv",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",
