@@ -2,8 +2,7 @@
   <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
-Nada tunnels TCP, UDP, IP, and Ethernet over HTTP/3. The same binary runs as a MASQUE
-relay or as a client for CONNECT-UDP, CONNECT-IP and CONNECT-Ethernet.
+Nada is a sovereign relay for secure, resilient, and quantum-safe communication.
 
 ## Technology stack
 
@@ -11,7 +10,7 @@ relay or as a client for CONNECT-UDP, CONNECT-IP and CONNECT-Ethernet.
 [![DOI 10.1145/3822163.3827940](docs/assets/doi-3822163.3827940.svg)](https://dl.acm.org/doi/10.1145/3822163.3827940)
 [![DOI 10.2313/NET-2026-05-1_10](docs/assets/doi-NET-2026-05-1_10.svg)](https://doi.org/10.2313/NET-2026-05-1_10)
 
-Nada is based on:
+Nada tunnels TCP, UDP, IP, and Ethernet over HTTP/3 based on:
 
 - [HTTP/3 CONNECT](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4) (RFC 9114)
 - [CONNECT-UDP](https://datatracker.ietf.org/doc/rfc9298/) (RFC 9298)
@@ -25,14 +24,16 @@ Nada is based on:
 Please cite [CITATION.cff](CITATION.cff) if you use Nada in your research.
 
 ## Features
+
+Nada is compatible with Apple's [NERelay API](https://developer.apple.com/documentation/networkextension/nerelaymanager).
+
 ### Post-quantum encryption
 
 The relay supports `X25519MLKEM768` and `SecP256r1MLKEM768` for hybrid post-quantum
 TLS 1.3 key agreement by default. Both combine ECDHE with
 [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
 
-
-### Cyberresilience
+### Multipath resilience
 
 MPQUIC clients can establish redundant paths to the Nada relay.
 Should the primary path fail, MASQUE Nada continues forwarding traffic over the extra paths.
