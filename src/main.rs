@@ -7,6 +7,7 @@ mod h3_noq;
 mod packet;
 mod prios;
 mod relay;
+mod tcp;
 mod tls;
 
 use args::{Cli, Command};

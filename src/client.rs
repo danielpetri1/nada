@@ -1,14 +1,12 @@
-//! One long-lived Extended CONNECT request per client. The application or LAN
-//! stays outside Nada, using a local UDP port, a TUN or a bridged TAP.
+//! Tunnel traffic from a local TCP or UDP socket, TUN or TAP over HTTP/3.
+mod tcp;
+mod udp;
 use crate::{
     args::{ClientArgs, Substrate},
-    capsules::{append_datagram_capsule, Capsule, CapsuleDeframer},
-    dgrams::{DatagramDrops, DatagramHeader, DatagramRouter, MAX_UDP_PAYLOAD},
+    capsules::{append_datagram_capsule, Capsule},
+    dgrams::{DatagramDrops, DatagramHeader, DatagramRouter},
     h3_noq,
-    packet::{
-        ip::{Control, Negotiation},
-        Link, Role, ETHERNET_PATH, MAX_PACKET, SITE_PATH,
-    },
+    packet::{ip::Control, Link, Role, ETHERNET_PATH, MAX_PACKET, SITE_PATH},
     tls, Error,
 };
 use bytes::{Buf, Bytes, BytesMut};
@@ -17,16 +15,27 @@ use h3::{client, ext::Protocol, ConnectionState};
 use http::{Method, Request, Uri};
 use std::{borrow::Cow, collections::HashSet, future::poll_fn, task::Poll, time::Duration};
 use tokio::{
-    net::UdpSocket,
+    net::{TcpListener, UdpSocket},
     sync::mpsc,
     time::{timeout, timeout_at, Instant},
 };
 
 type Result<T> = std::result::Result<T, Error>;
 type Stream = client::RequestStream<h3_noq::BidiStream<Bytes>, Bytes>;
+type RequestSend = client::RequestStream<h3_noq::SendStream<Bytes>, Bytes>;
+type SendRequest = client::SendRequest<h3_noq::OpenStreams, Bytes>;
 
 impl ClientArgs {
     fn request(&self) -> Result<Request<()>> {
+        if let Some(target) = self.connect_tcp {
+            if target.port() == 0 {
+                return Err("target port must be nonzero".into());
+            }
+            let uri = Uri::builder().authority(target.to_string()).build()?;
+            return Ok(Request::connect(uri)
+                .header("priority", &self.priority)
+                .body(())?);
+        }
         let (protocol, path) = if let Some(target) = self.connect_udp {
             if target.port() == 0 {
                 return Err("target port must be nonzero".into());
@@ -132,12 +141,19 @@ async fn open_backups(conn: &noq::Connection, paths: Vec<noq::FourTuple>) -> Res
 }
 
 enum Local<'a> {
-    Packet(Link<'a>),
     Udp(UdpSocket),
+    Tcp(TcpListener),
+    Packet(Link<'a>),
 }
 
 impl<'a> Local<'a> {
     async fn open(args: &'a ClientArgs) -> Result<Self> {
+        if let Some(addr) = args.tcp_listen {
+            if !addr.ip().is_loopback() {
+                return Err("--tcp-listen requires a loopback address".into());
+            }
+            return Ok(Self::Tcp(TcpListener::bind(addr).await?));
+        }
         if let Some(addr) = args.udp_listen {
             if !addr.ip().is_loopback() {
                 return Err("--udp-listen requires a loopback address".into());
@@ -151,58 +167,6 @@ impl<'a> Local<'a> {
             .or(args.connect_ethernet.as_ref())
             .ok_or("missing interface")?;
         Ok(Self::Packet(Link::attach(interface, Role::Client)?))
-    }
-
-    async fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        match self {
-            Self::Udp(socket) => {
-                if socket.peer_addr().is_ok() {
-                    return Ok(socket.recv(buffer).await?);
-                }
-                let (size, sender) = socket.recv_from(buffer).await?;
-                socket.connect(sender).await?;
-                Ok(size)
-            }
-            Self::Packet(link) => loop {
-                let size = link.device.read(buffer).await?;
-                if size == 0 {
-                    return Err("packet interface closed".into());
-                }
-                if link.accepts(&buffer[..size], false) {
-                    return Ok(size);
-                }
-            },
-        }
-    }
-
-    async fn write(&self, payload: &[u8]) -> Result<()> {
-        match self {
-            Self::Udp(socket) if payload.len() <= MAX_UDP_PAYLOAD && socket.peer_addr().is_ok() => {
-                socket.send(payload).await?;
-            }
-            Self::Packet(link) if link.accepts(payload, true) => link.device.write(payload).await?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn established(&self, use_datagrams: bool, start: Instant) -> Result<()> {
-        let setup_us = start.elapsed().as_micros();
-        match self {
-            Self::Udp(socket) => {
-                tracing::info!(listen = %socket.local_addr()?, use_datagrams, setup_us, "CONNECT-UDP tunnel established")
-            }
-            Self::Packet(link) if link.ethernet() => tracing::info!(
-                interface = link.interface.name,
-                use_datagrams,
-                setup_us,
-                "CONNECT-Ethernet tunnel established"
-            ),
-            Self::Packet(link) => {
-                tracing::info!(interface = link.interface.name, site = ?link.interface.site, use_datagrams, setup_us, "CONNECT-IP tunnel established")
-            }
-        }
-        Ok(())
     }
 }
 
@@ -221,9 +185,9 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     .await??;
     let outer_connect_us = start.elapsed().as_micros();
     timeout_at(deadline, open_backups(&conn, paths)).await??;
-    // The first and only request has quarter stream ID zero and context ID zero.
     let offer_datagrams = match (&local, args.substrate) {
-        (_, Substrate::Reliable) => false,
+        (Local::Tcp(_), _) | (_, Substrate::Reliable) => false,
+        // A TUN or TAP uses one stream with quarter stream ID zero and context ID zero.
         (Local::Packet(link), Substrate::Auto) => link
             .frame_size(2)
             .is_none_or(|required| conn.max_datagram_size().is_some_and(|max| max >= required)),
@@ -252,19 +216,33 @@ pub async fn run(args: ClientArgs) -> Result<()> {
         }),
     )
     .await??;
-    if !extended {
-        return Err("relay did not enable Extended CONNECT".into());
-    }
     let use_datagrams = offer_datagrams && datagrams && conn.max_datagram_size().is_some();
-    if args.substrate == Substrate::Unreliable && !use_datagrams {
-        return Err("relay did not negotiate QUIC and HTTP Datagrams".into());
+    if !matches!(local, Local::Tcp(_)) {
+        if !extended {
+            return Err("relay did not enable Extended CONNECT".into());
+        }
+        if args.substrate == Substrate::Unreliable && !use_datagrams {
+            return Err("relay did not negotiate QUIC and HTTP Datagrams".into());
+        }
     }
     tracing::info!(outer_connect_us, use_datagrams, cc = %args.cc, "Outer HTTP/3 connection established");
+    let datagrams = Datagrams {
+        conn: &conn,
+        router: DatagramRouter::new(conn.stable_id()),
+        use_datagrams,
+    };
     let result = tokio::select! {
+        result = datagrams.route(), if use_datagrams => result,
         error = driver.wait_idle() => Err(format!("HTTP/3 connection closed: {error}").into()),
         result = async {
-            let stream = timeout_at(deadline, sender.send_request(request)).await??;
-            forward(stream, &local, &conn, use_datagrams, start, deadline).await
+            match local {
+                Local::Tcp(listener) => tcp::serve(listener, &sender, request, args.timeout_secs, start).await,
+                Local::Udp(socket) => udp::serve(&socket, &sender, request, &datagrams, args.timeout_secs, start).await,
+                Local::Packet(link) => {
+                    let stream = timeout_at(deadline, sender.send_request(request)).await??;
+                    forward_packets(stream, &link, &datagrams, start, deadline).await
+                }
+            }
         } => result,
         result = crate::stopped() => result.map_err(Error::from),
     };
@@ -276,27 +254,50 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     result
 }
 
-async fn forward(
-    mut stream: Stream,
-    local: &Local<'_>,
-    conn: &noq::Connection,
+struct Datagrams<'a> {
+    conn: &'a noq::Connection,
+    router: DatagramRouter,
     use_datagrams: bool,
-    start: Instant,
-    deadline: Instant,
-) -> Result<()> {
-    let header = DatagramHeader::new(stream.id());
-    let router = DatagramRouter::new(conn.stable_id());
-    let mut flow = router.register(stream.id());
-    let drops = DatagramDrops::default();
-    let (mut decoder, mut negotiation) = match local {
-        Local::Packet(link) => {
-            if use_datagrams {
-                link.wait_for_mtu(conn, header.len(), deadline).await?;
+}
+
+impl Datagrams<'_> {
+    // All request streams on this connection share a single QUIC datagram reader.
+    async fn route(&self) -> Result<()> {
+        let drops = DatagramDrops::default();
+        loop {
+            let data = self.conn.read_datagram().await?;
+            if let Err(error) = self.router.route([data], &drops) {
+                self.conn
+                    .close(noq::VarInt::from_u32(0x33), b"Invalid HTTP Datagram");
+                return Err(format!("invalid HTTP Datagram: {error:?}").into());
             }
-            (link.decoder(), Some(link.negotiation()))
         }
-        Local::Udp(_) => (CapsuleDeframer::default(), None),
-    };
+    }
+
+    async fn send(
+        &self,
+        header: &DatagramHeader,
+        stream: &mut RequestSend,
+        batch: &mut BytesMut,
+        payload: &[u8],
+    ) -> Result<()> {
+        if self.use_datagrams {
+            match self.conn.send_datagram_wait(header.encode(payload)).await {
+                Ok(()) => {}
+                Err(noq::SendDatagramError::TooLarge) => {
+                    tracing::debug!(bytes = payload.len(), "Dropped oversized outgoing datagram")
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            append_datagram_capsule(batch, payload);
+            stream.send_data(batch.split().freeze()).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn accept_datagrams(stream: &mut Stream, deadline: Instant) -> Result<()> {
     let response = timeout_at(deadline, stream.recv_response()).await??;
     if !response.status().is_success() {
         return Err(format!("relay returned {}", response.status()).into());
@@ -308,13 +309,46 @@ async fn forward(
     {
         return Err("relay did not opt into the Capsule Protocol".into());
     }
+    Ok(())
+}
+
+async fn forward_packets(
+    mut stream: Stream,
+    link: &Link<'_>,
+    datagrams: &Datagrams<'_>,
+    start: Instant,
+    deadline: Instant,
+) -> Result<()> {
+    let header = DatagramHeader::new(stream.id());
+    let mut flow = datagrams.router.register(stream.id());
+    let use_datagrams = datagrams.use_datagrams;
+    if use_datagrams {
+        link.wait_for_mtu(datagrams.conn, header.len(), deadline)
+            .await?;
+    }
+    accept_datagrams(&mut stream, deadline).await?;
     let (mut send, mut receive) = stream.split();
-    if let Some(data) = negotiation.as_ref().and_then(Negotiation::initial) {
+    let mut decoder = link.decoder();
+    let mut negotiation = link.negotiation();
+    if let Some(data) = negotiation.initial() {
         timeout_at(deadline, send.send_data(data)).await??;
     }
-    let mut ready = negotiation.as_ref().is_none_or(Negotiation::ready);
+    let established = || {
+        let setup_us = start.elapsed().as_micros();
+        if link.ethernet() {
+            tracing::info!(
+                interface = link.interface.name,
+                use_datagrams,
+                setup_us,
+                "CONNECT-Ethernet tunnel established"
+            );
+        } else {
+            tracing::info!(interface = link.interface.name, site = ?link.interface.site, use_datagrams, setup_us, "CONNECT-IP tunnel established");
+        }
+    };
+    let mut ready = negotiation.ready();
     if ready {
-        local.established(use_datagrams, start)?;
+        established();
     }
 
     // Keep consuming responses while a reliable upload waits for stream credit.
@@ -327,15 +361,12 @@ async fn forward(
                 while !chunk.is_empty() {
                     match decoder.read_capsule(&mut chunk)? {
                         Some(Capsule::Datagram(payload))
-                            if negotiation.as_ref().is_none_or(Negotiation::ready) =>
+                            if negotiation.ready() && link.accepts(payload, true) =>
                         {
-                            local.write(payload).await?
+                            link.device.write(payload).await?
                         }
                         Some(Capsule::IpControl { kind, body }) => {
-                            let Some(state) = negotiation.as_mut() else {
-                                continue;
-                            };
-                            if let Some(control) = state.receive(kind, body)? {
+                            if let Some(control) = negotiation.receive(kind, body)? {
                                 controls.send(control).await?;
                             }
                         }
@@ -359,24 +390,28 @@ async fn forward(
                         Control::Reply(data) => send.send_data(data).await?,
                         Control::Ready => {
                             ready = true;
-                            local.established(use_datagrams, start)?;
+                            established();
                         }
                     }
                 }
-                Some(data) = flow.recv(), if ready && use_datagrams => local.write(&data).await?,
-                size = local.read(&mut packet), if ready => {
-                    let payload = &packet[..size?];
-                    if use_datagrams {
-                        if let Local::Packet(link) = local { link.check_ipv6(conn, header.len())?; }
-                        match conn.send_datagram_wait(header.encode(payload)).await {
-                            Ok(()) => {}
-                            Err(noq::SendDatagramError::TooLarge) => tracing::debug!(bytes = payload.len(), "Dropped oversized outgoing datagram"),
-                            Err(error) => return Err(error.into()),
-                        }
-                    } else {
-                        append_datagram_capsule(&mut batch, payload);
-                        send.send_data(batch.split().freeze()).await?;
+                Some(data) = flow.recv(), if ready && use_datagrams => {
+                    if link.accepts(&data, true) {
+                        link.device.write(&data).await?;
                     }
+                }
+                size = link.device.read(&mut packet), if ready => {
+                    let size = size?;
+                    if size == 0 {
+                        return Err("packet interface closed".into());
+                    }
+                    let payload = &packet[..size];
+                    if !link.accepts(payload, false) {
+                        continue;
+                    }
+                    if use_datagrams {
+                        link.check_ipv6(datagrams.conn, header.len())?;
+                    }
+                    datagrams.send(&header, &mut send, &mut batch, payload).await?;
                 }
             }
         }
@@ -384,15 +419,6 @@ async fn forward(
     tokio::select! {
         result = download => result,
         result = upload => result,
-        result = async {
-            loop {
-                let data = conn.read_datagram().await?;
-                if let Err(error) = router.route([data], &drops) {
-                    conn.close(noq::VarInt::from_u32(0x33), b"Invalid HTTP Datagram");
-                    return Err(format!("invalid HTTP Datagram: {error:?}").into());
-                }
-            }
-        }, if use_datagrams => result,
     }
 }
 
@@ -445,12 +471,7 @@ mod tests {
                 "/.well-known/masque/ethernet/",
             ),
             (
-                &[
-                    "--connect-udp",
-                    "[2001:db8::1]:443",
-                    "--udp-listen",
-                    "[::1]:4433",
-                ],
+                &["--connect-udp", "[2001:db8::1]:443"],
                 Protocol::CONNECT_UDP,
                 "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/",
             ),
@@ -463,7 +484,7 @@ mod tests {
         }
         for invalid in [
             &[][..],
-            &["--connect-udp", "127.0.0.1:53"],
+            &["--connect-ethernet", "tap0", "--udp-listen", "[::1]:4433"],
             &[
                 "--connect-ethernet",
                 "tap0",
@@ -480,6 +501,61 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn udp_listener_defaults_to_port_18018_only_for_connect_udp() {
+        let target = ["--connect-udp", "127.0.0.1:53"];
+        assert_eq!(
+            parse(&target).unwrap().udp_listen,
+            Some("[::1]:18018".parse().unwrap())
+        );
+        let args = parse(&[target[0], target[1], "--udp-listen", "127.0.0.1:5353"]).unwrap();
+        assert_eq!(args.udp_listen, Some("127.0.0.1:5353".parse().unwrap()));
+        assert_eq!(
+            parse(&["--connect-ethernet", "tap0"]).unwrap().udp_listen,
+            None
+        );
+    }
+
+    #[test]
+    fn tcp_listener_opens_an_authority_only_connect_request() {
+        let args = parse(&["--connect-tcp", "[2001:db8::1]:443"]).unwrap();
+        assert_eq!(args.tcp_listen, Some("[::1]:18018".parse().unwrap()));
+        assert_eq!(args.udp_listen, None);
+        let request = args.request().unwrap();
+        assert_eq!(request.method(), Method::CONNECT);
+        assert_eq!(
+            request.uri().authority().unwrap().as_str(),
+            "[2001:db8::1]:443"
+        );
+        assert!(request.uri().scheme().is_none());
+        assert!(request.uri().path_and_query().is_none());
+        assert!(request.extensions().get::<Protocol>().is_none());
+        assert!(!request.headers().contains_key("capsule-protocol"));
+
+        let args = parse(&[
+            "--connect-tcp",
+            "127.0.0.1:443",
+            "--tcp-listen",
+            "127.0.0.1:8443",
+        ])
+        .unwrap();
+        assert_eq!(args.tcp_listen, Some("127.0.0.1:8443".parse().unwrap()));
+        assert!(parse(&[
+            "--connect-udp",
+            "127.0.0.1:53",
+            "--tcp-listen",
+            "[::1]:4433"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--connect-tcp",
+            "127.0.0.1:443",
+            "--connect-udp",
+            "127.0.0.1:53"
+        ])
+        .is_err());
     }
 
     #[test]

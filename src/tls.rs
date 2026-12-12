@@ -136,7 +136,7 @@ pub fn client_config(args: &ClientArgs, max_paths: u32) -> Result<noq::ClientCon
     }
     let mut transport = transport_config(args.cc, max_paths)?;
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    if args.substrate == Substrate::Reliable {
+    if args.connect_tcp.is_some() || args.substrate == Substrate::Reliable {
         transport.datagram_receive_buffer_size(None);
     }
     if args.qlog {

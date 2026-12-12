@@ -2,6 +2,7 @@ use super::{
     connect_error, reply, resolve_hostname, stream_error, Destination, RequestRecv, RequestSend,
     TunnelResult, TunnelStats,
 };
+use crate::tcp::TcpTunnelSocket;
 use bytes::{Buf, BytesMut};
 use http::{Response, StatusCode};
 use std::{
@@ -39,11 +40,8 @@ pub async fn forward(
                 .map_err(stream_error);
         }
     };
-    let mut target = TcpTarget {
-        socket,
-        finished: false,
-    };
-    let address = target.socket.peer_addr().map_err(connect_error)?;
+    let mut target = TcpTunnelSocket::new(socket);
+    let address = target.stream.peer_addr().map_err(connect_error)?;
     send.send_response(Response::new(()))
         .await
         .map_err(stream_error)?;
@@ -51,7 +49,7 @@ pub async fn forward(
     tracing::debug!(id, %stream_id, %address, "TCP tunnel established");
     let mut stats = TunnelStats::new(id, stream_id);
 
-    let (mut target_read, mut target_write) = target.socket.split();
+    let (mut target_read, mut target_write) = target.stream.split();
     let upload_bytes = &mut stats.upload_bytes;
     let download_bytes = &mut stats.download.bytes;
     let upload = async {
@@ -86,7 +84,7 @@ pub async fn forward(
     };
     // A clean FIN ends one direction. An error aborts the whole tunnel.
     tokio::try_join!(upload, download)?;
-    target.finished = true;
+    target.finish();
     Ok(())
 }
 
@@ -101,20 +99,4 @@ async fn connect(destination: &Destination) -> io::Result<TcpStream> {
     }?;
     socket.set_nodelay(true)?;
     Ok(socket)
-}
-
-struct TcpTarget {
-    socket: TcpStream,
-    finished: bool,
-}
-
-impl Drop for TcpTarget {
-    fn drop(&mut self) {
-        // RFC 9114 §4.4. Abort the target connection on a failed or cancelled tunnel.
-        if !self.finished {
-            if let Err(error) = self.socket.set_zero_linger() {
-                tracing::debug!(%error, "Could not configure TCP reset on close");
-            }
-        }
-    }
 }

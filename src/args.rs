@@ -1,4 +1,7 @@
-use clap::{builder::TypedValueParser, Parser, Subcommand, ValueEnum};
+use clap::{
+    builder::{ArgPredicate, TypedValueParser},
+    Parser, Subcommand, ValueEnum,
+};
 use noq::congestion::{Bbr3Config, ControllerFactory, CubicConfig, NewRenoConfig};
 use std::collections::HashSet;
 use std::fmt;
@@ -10,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_RELAY_ADDRESS: &str = "[::1]:443";
+const DEFAULT_LOCAL_PROXY_ADDRESS: &str = "[::1]:18018";
 
 /// Nada's command-line entry point.
 #[derive(Parser, Debug)]
@@ -27,7 +31,7 @@ pub struct Cli {
 pub enum Command {
     /// Run the HTTP/3 MASQUE relay.
     Relay(Box<RelayArgs>),
-    /// Connect a local UDP socket, TUN or TAP to a MASQUE relay.
+    /// Connect a local TCP or UDP socket, TUN or TAP to a MASQUE relay.
     Client(Box<ClientArgs>),
 }
 
@@ -127,7 +131,7 @@ pub struct RelayArgs {
 
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("tunnel").required(true)
-    .args(["connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"])))]
+    .args(["connect_tcp", "connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"])))]
 pub struct ClientArgs {
     /// Local QUIC socket. Use a wildcard address for multiple source IPs.
     #[arg(long)]
@@ -153,11 +157,29 @@ pub struct ClientArgs {
     /// Backup path source address. Defaults to the primary relay if --extra-relay is absent.
     #[arg(long)]
     pub extra_source: Vec<IpAddr>,
-    /// UDP destination at the relay. The first local sender owns this tunnel.
-    #[arg(long, requires = "udp_listen", value_name = "IP:PORT")]
+    /// TCP destination at the relay. Each local connection opens a CONNECT request.
+    #[arg(long, value_name = "IP:PORT")]
+    pub connect_tcp: Option<SocketAddr>,
+    /// Loopback TCP listen address. Defaults to [::1]:18018 with --connect-tcp.
+    #[arg(
+        long,
+        requires = "connect_tcp",
+        conflicts_with_all = ["connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"],
+        value_name = "IP:PORT",
+        default_value_if("connect_tcp", ArgPredicate::IsPresent, DEFAULT_LOCAL_PROXY_ADDRESS)
+    )]
+    pub tcp_listen: Option<SocketAddr>,
+    /// UDP destination at the relay. Each local source address and port gets a CONNECT-UDP request.
+    #[arg(long, value_name = "IP:PORT")]
     pub connect_udp: Option<SocketAddr>,
-    /// Loopback socket for one local UDP application.
-    #[arg(long, requires = "connect_udp", value_name = "IP:PORT")]
+    /// Loopback UDP listen address. Defaults to [::1]:18018 with --connect-udp.
+    #[arg(
+        long,
+        requires = "connect_udp",
+        conflicts_with_all = ["connect_tcp", "connect_ip", "connect_ip_site", "connect_ethernet"],
+        value_name = "IP:PORT",
+        default_value_if("connect_udp", ArgPredicate::IsPresent, DEFAULT_LOCAL_PROXY_ADDRESS)
+    )]
     pub udp_listen: Option<SocketAddr>,
     /// Request the preconfigured remote-access address(es) on a Linux TUN.
     #[arg(long, value_name = "TUN=ADDRESS[+ADDRESS]")]
@@ -171,6 +193,7 @@ pub struct ClientArgs {
     /// TLS 1.3 key agreement group(s), separated by colons.
     #[arg(long, env = "TLS_CURVES_LIST", default_value = crate::tls::DEFAULT_TLS_CURVES_LIST)]
     pub tunnel_tls_group: String,
+    /// Delivery mode for CONNECT-UDP, CONNECT-IP and CONNECT-Ethernet.
     #[arg(long, value_enum, default_value = "auto")]
     pub substrate: Substrate,
     #[arg(long, env = "NADA_CC", value_enum, ignore_case = true, default_value_t = CongestionController::Bbr3)]
@@ -178,7 +201,7 @@ pub struct ClientArgs {
     /// HTTP Priority for the CONNECT request.
     #[arg(long, default_value = "u=3,i")]
     pub priority: String,
-    /// Time limit in seconds for the entire tunnel setup.
+    /// Time limit in seconds for connection setup and each new tunnel.
     #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..).map(Duration::from_secs))]
     pub timeout_secs: Duration,
     #[arg(long, default_value = "info", value_parser = ["off", "info", "debug", "trace"])]

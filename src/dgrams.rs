@@ -171,7 +171,10 @@ mod tests {
     #[test]
     fn http_datagrams_use_the_quarter_stream_id_followed_by_context_zero() {
         for (stream, expected) in [
-            (252, b"\x3f\0".as_slice()),
+            (0, b"\0\0".as_slice()),
+            (4, b"\x01\0"),
+            (8, b"\x02\0"),
+            (252, b"\x3f\0"),
             (256, b"\x40\x40\0"),
             (1 << 16, b"\x80\x00\x40\x00\0"),
             (1 << 32, b"\xc0\x00\x00\x00\x40\x00\x00\x00\0"),
