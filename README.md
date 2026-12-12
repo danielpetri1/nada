@@ -2,7 +2,8 @@
   <img src="docs/assets/nada-header.svg" alt="∅ Nada" width="360" height="200">
 </h1>
 
-Nada is a MASQUE relay that securely tunnels TCP, UDP, IP, and Ethernet over HTTP/3.
+Nada tunnels TCP, UDP, IP, and Ethernet over HTTP/3. The same binary runs as a MASQUE
+relay or as a client for CONNECT-UDP, CONNECT-IP and CONNECT-Ethernet.
 
 ## Technology stack
 
@@ -73,8 +74,17 @@ source ./env.sh
 nada relay
 ```
 
-On Linux, [configure a TUN or TAP](docs/linux-tunnels.md) to enable CONNECT-IP or CONNECT-Ethernet.
-See `nada relay --help` for options and the [documentation](docs/) for more information on how to use Nada.
+On Linux, see [remote access](docs/linux-tunnels.md) and [site-to-site VPNs](docs/site-to-site.md)
+for TUN routing, TAP bridging and mutual TLS. Use `nada client --help` and `nada relay --help` for options.
+
+For CONNECT-UDP, point one local application at the loopback port. Its first UDP
+sender owns the tunnel until the client exits.
+
+```sh
+nada client --bind '[::]:0' --relay '[2001:db8::1]:443' \
+    --relay-name relay.example --relay-ca certs/relay-ca.pem \
+    --udp-listen '[::1]:5353' --connect-udp '[2001:db8::53]:53'
+```
 
 ### Experimental features
 

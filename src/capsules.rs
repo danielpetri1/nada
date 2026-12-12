@@ -29,6 +29,8 @@ pub fn append_datagram_capsule(batch: &mut BytesMut, payload: &[u8]) {
     batch.extend_from_slice(payload);
 }
 
+pub const ADDRESS_ASSIGN: u64 = 0x01;
+pub const ROUTE_ADVERTISEMENT: u64 = 0x03;
 pub const ADDRESS_REQUEST: u64 = 0x02;
 pub const DRAFT_ADDRESS_REQUEST: u64 = 0x1eca6a01;
 
@@ -46,7 +48,7 @@ pub fn append_capsule(batch: &mut BytesMut, kind: u64, body: &[u8]) {
 
 pub enum Capsule<'a> {
     Datagram(&'a [u8]),
-    AddressRequest { kind: u64, body: &'a [u8] },
+    IpControl { kind: u64, body: &'a [u8] },
 }
 
 /// Incrementally decodes capsules, preserving packet boundaries.
@@ -97,11 +99,13 @@ impl CapsuleDeframer {
                 {
                     Some(kind)
                 }
-                ADDRESS_REQUEST | DRAFT_ADDRESS_REQUEST if self.ip_controls => {
+                ADDRESS_ASSIGN | ROUTE_ADVERTISEMENT | ADDRESS_REQUEST | DRAFT_ADDRESS_REQUEST
+                    if self.ip_controls =>
+                {
                     if length > u16::MAX as u64 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "address request too large",
+                            "IP control capsule too large",
                         ));
                     }
                     Some(kind)
@@ -133,7 +137,7 @@ impl CapsuleDeframer {
                 .filter(|payload| payload.len() <= self.max_payload)
                 .map(Capsule::Datagram))
         } else {
-            Ok(Some(Capsule::AddressRequest { kind, body }))
+            Ok(Some(Capsule::IpControl { kind, body }))
         }
     }
 
@@ -287,7 +291,7 @@ mod tests {
         for mut chunk in wire.chunks(3) {
             while !chunk.is_empty() {
                 match decoder.read_capsule(&mut chunk).unwrap() {
-                    Some(Capsule::AddressRequest { kind, body }) => {
+                    Some(Capsule::IpControl { kind, body }) => {
                         assert_eq!(kind, DRAFT_ADDRESS_REQUEST);
                         assert_eq!(body, request);
                         assert_eq!(count, 0);

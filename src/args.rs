@@ -26,7 +26,9 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run the HTTP/3 MASQUE relay.
-    Relay(RelayArgs),
+    Relay(Box<RelayArgs>),
+    /// Connect a local UDP socket, TUN or TAP to a MASQUE relay.
+    Client(Box<ClientArgs>),
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -52,6 +54,10 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_CERT")]
     pub cert: PathBuf,
 
+    /// Require clients to present certificates signed by this CA.
+    #[arg(long, env = "RELAY_CLIENT_CA")]
+    pub client_ca: Option<PathBuf>,
+
     /// Path to the private TLS key.
     #[arg(long, env = "RELAY_KEY")]
     pub key: PathBuf,
@@ -70,7 +76,7 @@ pub struct RelayArgs {
     )]
     pub cc: CongestionController,
 
-    /// Timeout in seconds for peer settings, destination DNS, or establishing a TCP connection.
+    /// Timeout in seconds for tunnel setup, peer settings, or destination DNS.
     #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..).map(Duration::from_secs))]
     pub connect_timeout: Duration,
 
@@ -91,6 +97,10 @@ pub struct RelayArgs {
         value_delimiter = ','
     )]
     pub connect_ip: Vec<Interface>,
+
+    /// Route two LANs over /corp. Each CIDR names the address reserved for the opposite gateway.
+    #[arg(long, env = "RELAY_CONNECT_IP_SITE", value_name = "TUN=LOCAL_CIDR,REMOTE_CIDR", value_parser = site_interface)]
+    pub connect_ip_site: Option<Interface>,
 
     /// Attach an existing Linux TAP to one CONNECT-Ethernet session. Repeat per interface.
     #[arg(
@@ -115,11 +125,78 @@ pub struct RelayArgs {
     pub qlog: bool,
 }
 
+#[derive(clap::Args, Debug)]
+#[command(group(clap::ArgGroup::new("tunnel").required(true)
+    .args(["connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"])))]
+pub struct ClientArgs {
+    /// Local QUIC socket. Use a wildcard address for multiple source IPs.
+    #[arg(long)]
+    pub bind: SocketAddr,
+    /// QUIC address of the relay.
+    #[arg(long)]
+    pub relay: SocketAddr,
+    /// TLS server name and HTTP authority.
+    #[arg(long)]
+    pub relay_name: String,
+    /// PEM trust anchors for the relay certificate.
+    #[arg(long)]
+    pub relay_ca: PathBuf,
+    /// PEM certificate chain for mutual TLS.
+    #[arg(long, requires = "client_key")]
+    pub client_cert: Option<PathBuf>,
+    /// PEM private key for mutual TLS.
+    #[arg(long, requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+    /// Backup relay address, paired by position with --extra-source.
+    #[arg(long)]
+    pub extra_relay: Vec<SocketAddr>,
+    /// Backup path source address. Defaults to the primary relay if --extra-relay is absent.
+    #[arg(long)]
+    pub extra_source: Vec<IpAddr>,
+    /// UDP destination at the relay. The first local sender owns this tunnel.
+    #[arg(long, requires = "udp_listen", value_name = "IP:PORT")]
+    pub connect_udp: Option<SocketAddr>,
+    /// Loopback socket for one local UDP application.
+    #[arg(long, requires = "connect_udp", value_name = "IP:PORT")]
+    pub udp_listen: Option<SocketAddr>,
+    /// Request the preconfigured remote-access address(es) on a Linux TUN.
+    #[arg(long, value_name = "TUN=ADDRESS[+ADDRESS]")]
+    pub connect_ip: Option<Interface>,
+    /// Route two LANs over /corp. Each CIDR names the address reserved for the opposite gateway.
+    #[arg(long, value_name = "TUN=LOCAL_CIDR,REMOTE_CIDR", value_parser = site_interface)]
+    pub connect_ip_site: Option<Interface>,
+    /// Attach an existing Linux TAP, optionally bridged to a LAN.
+    #[arg(long, value_name = "TAP", value_parser = tap_interface)]
+    pub connect_ethernet: Option<Interface>,
+    /// TLS 1.3 key agreement group(s), separated by colons.
+    #[arg(long, env = "TLS_CURVES_LIST", default_value = crate::tls::DEFAULT_TLS_CURVES_LIST)]
+    pub tunnel_tls_group: String,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub substrate: Substrate,
+    #[arg(long, env = "NADA_CC", value_enum, ignore_case = true, default_value_t = CongestionController::Bbr3)]
+    pub cc: CongestionController,
+    /// HTTP Priority for the CONNECT request.
+    #[arg(long, default_value = "u=3,i")]
+    pub priority: String,
+    /// Time limit in seconds for the entire tunnel setup.
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..).map(Duration::from_secs))]
+    pub timeout_secs: Duration,
+    #[arg(long, default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
+    pub log_level: String,
+    /// Write client traces under client-qlog/ in the working directory.
+    #[arg(long)]
+    pub qlog: bool,
+    /// Append TLS secrets to tls-client.key in the working directory.
+    #[arg(long)]
+    pub log_keys: bool,
+}
+
 /// A preconfigured TUN with the peer addresses of its IP tunnel, or a TAP without any.
 #[derive(Debug, Clone)]
 pub struct Interface {
     pub name: String,
     pub peers: Vec<IpAddr>,
+    pub site: Option<crate::packet::ip::Site>,
 }
 
 fn interface_name(value: &str) -> Result<String, &'static str> {
@@ -139,6 +216,19 @@ fn tap_interface(value: &str) -> Result<Interface, &'static str> {
     Ok(Interface {
         name: interface_name(value)?,
         peers: Vec::new(),
+        site: None,
+    })
+}
+
+fn site_interface(value: &str) -> Result<Interface, &'static str> {
+    let (name, sites) = value
+        .split_once('=')
+        .ok_or("expected TUN=LOCAL_CIDR,REMOTE_CIDR")?;
+    let site = sites.parse::<crate::packet::ip::Site>()?;
+    Ok(Interface {
+        name: interface_name(name)?,
+        peers: vec![site.local.address],
+        site: Some(site),
     })
 }
 
@@ -165,9 +255,12 @@ impl FromStr for Interface {
             }
             peers.push(peer);
         }
+        // RFC 9484 §4.7.3 requires IPv4 routes before IPv6 routes.
+        peers.sort_unstable();
         Ok(Self {
             name: interface_name(name)?,
             peers,
+            site: None,
         })
     }
 }
@@ -176,7 +269,12 @@ impl RelayArgs {
     pub fn validate_interfaces(&self) -> Result<(), &'static str> {
         let mut names = HashSet::new();
         let mut peers = HashSet::new();
-        for interface in self.connect_ip.iter().chain(&self.connect_ethernet) {
+        for interface in self
+            .connect_ip
+            .iter()
+            .chain(&self.connect_ip_site)
+            .chain(&self.connect_ethernet)
+        {
             if !names.insert(&interface.name) {
                 return Err(
                     "each CONNECT-IP or CONNECT-Ethernet tunnel needs a distinct interface",
@@ -291,8 +389,11 @@ mod tests {
             .into_iter()
             .chain(options.iter().copied()),
         )?
-        .command;
-        Ok(args)
+        .command
+        else {
+            unreachable!()
+        };
+        Ok(*args)
     }
 
     fn allows(args: &RelayArgs, port: u16) -> bool {

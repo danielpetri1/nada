@@ -1,7 +1,4 @@
 mod datagram;
-mod device;
-mod ethernet;
-mod ip;
 mod packet;
 mod socket;
 mod stats;
@@ -17,7 +14,6 @@ use crate::{
     tls, Error,
 };
 use bytes::Bytes;
-use device::Kind;
 use futures_util::StreamExt;
 use h3::{
     error::{Code, StreamError},
@@ -83,6 +79,11 @@ fn heartbeat_interval() -> time::Interval {
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.validate_interfaces()?;
+    if args.client_ca.is_none()
+        && (args.connect_ip_site.is_some() || !args.connect_ethernet.is_empty())
+    {
+        tracing::warn!("LAN access without client authentication. Use --client-ca to restrict access to trusted gateways.");
+    }
     let endpoint = socket::endpoint(&args, tls::server_config(&args)?)?;
     tracing::info!(
         address = %endpoint.local_addr()?,
@@ -314,10 +315,13 @@ async fn serve_request(
                     udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
                 }
                 RequestTarget::Ip => {
-                    packet::forward(Kind::Tun, &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(&relay.args.connect_ip, &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                }
+                RequestTarget::Site => {
+                    packet::forward(relay.args.connect_ip_site.as_slice(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
                 }
                 RequestTarget::Ethernet => {
-                    packet::forward(Kind::Tap, &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
+                    packet::forward(&relay.args.connect_ethernet, &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
                 }
             }
         } => result,
@@ -437,6 +441,7 @@ enum RequestTarget {
     Tcp(Destination),
     Udp(Destination),
     Ip,
+    Site,
     Ethernet,
 }
 
@@ -476,6 +481,9 @@ fn request_target(
             }
             match protocol {
                 Protocol::CONNECT_UDP => masque_target(uri.path()).map(RequestTarget::Udp),
+                Protocol::CONNECT_IP if uri.path() == crate::packet::SITE_PATH => {
+                    Some(RequestTarget::Site)
+                }
                 Protocol::CONNECT_IP if ip_path(uri.path()) => Some(RequestTarget::Ip),
                 Protocol::CONNECT_ETHERNET if ethernet_path(uri.path()) => {
                     Some(RequestTarget::Ethernet)

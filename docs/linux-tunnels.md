@@ -8,7 +8,7 @@ The full-tunnel example in [RFC 9484, Section 8.1](https://www.rfc-editor.org/rf
 `192.0.2.11` and advertises `0.0.0.0/0`. This walkthrough uses `2001:db8:18::11` as the IPv6 client address. The relay
 advertises the address range covered by `::/0`. The client setup adds a host route to the test target.
 
-CONNECT-IP currently supports remote access only.
+For routed or bridged LANs and mutual TLS, see [site-to-site VPNs](site-to-site.md).
 
 `--connect-ip "TUN=ADDRESS"` entries name the TUN device and the address used by the client.
 
@@ -33,6 +33,11 @@ sudo ip -6 addr add 2001:db8:18::11/128 dev nada-client0
 
 # Send packets destined to the target into the tunnel
 sudo ip -6 route replace 2001:db8:18:2::2/128 dev nada-client0
+
+# Start this after the relay is listening.
+nada client --bind '[::]:0' --relay '[2001:db8:18:1::1]:443' \
+    --relay-name relay.example --relay-ca certs/relay-ca.pem \
+    --substrate reliable --connect-ip 'nada-client0=2001:db8:18::11'
 ```
 
 The client logs `CONNECT-IP tunnel established` once the relay has assigned the address, and keeps the tunnel open
@@ -129,7 +134,7 @@ sudo ip tuntap add dev nada-tap0 mode tap user "$(id -un)"
 sudo ip link set dev nada-tap0 mtu 1280 up
 sudo ip -6 addr add 2001:db8:18:3::2/64 dev nada-tap0 nodad
 
-RUST_LOG=info nada-client --bind '[::]:0' --relay '[2001:db8:18:1::1]:443' \
+nada client --bind '[::]:0' --relay '[2001:db8:18:1::1]:443' \
     --relay-name relay.example --relay-ca certs/relay-ca.pem \
     --tunnel-tls-group X25519MLKEM768 --substrate reliable --connect-ethernet nada-tap0
 ```

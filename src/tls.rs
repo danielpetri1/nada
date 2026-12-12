@@ -1,4 +1,7 @@
-use crate::{args::RelayArgs, Error};
+use crate::{
+    args::{ClientArgs, CongestionController, RelayArgs, Substrate},
+    Error,
+};
 use noq::{crypto::rustls::QuicServerConfig, ServerConfig, TransportConfig, VarInt};
 use rustls::{
     crypto::{aws_lc_rs, CryptoProvider},
@@ -19,7 +22,7 @@ use std::{
 
 const QLOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/qlog");
 const TLS_KEY_LOG_PATH: &str = "secrets/tls-relay.key";
-const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768:SecP256r1MLKEM768";
+pub const DEFAULT_TLS_CURVES_LIST: &str = "X25519MLKEM768:SecP256r1MLKEM768";
 // Leave space for QUIC and HTTP Datagram headers around a 1200-byte inner packet.
 const INITIAL_MTU: u16 = 1280;
 
@@ -32,10 +35,19 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
     let certs = CertificateDer::pem_file_iter(&args.cert)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(&args.key)?;
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider.clone()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let builder = if let Some(ca) = &args.client_ca {
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(trust_store(ca)?),
+            Arc::new(provider),
+        )
+        .build()?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut tls = builder.with_single_cert(certs, key)?;
     tls.alpn_protocols.push(b"h3".to_vec());
     if args.log_keys {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(TLS_KEY_LOG_PATH);
@@ -55,23 +67,8 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         );
     }
 
-    let mut transport = TransportConfig::default();
-    transport
-        .initial_mtu(INITIAL_MTU)
-        .max_idle_timeout(Some(Duration::from_secs(120).try_into()?))
-        .max_concurrent_bidi_streams(VarInt::from_u32(1000))
-        .receive_window(VarInt::from_u32(8 * 1024 * 1024))
-        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
-        .datagram_receive_buffer_size(Some(1024 * 1024))
-        .datagram_send_buffer_size(1024 * 1024)
-        .congestion_controller_factory(args.cc.factory());
-
-    if args.multipath {
-        transport
-            .max_concurrent_multipath_paths(args.max_paths)
-            .default_path_keep_alive_interval(Some(Duration::from_secs(1)))
-            .default_path_max_idle_timeout(Some(Duration::from_secs(3)));
-    }
+    let mut transport = transport_config(args.cc, if args.multipath { args.max_paths } else { 1 })?;
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(1000));
 
     if args.qlog {
         fs::create_dir_all(QLOG_DIR).map_err(|error| {
@@ -84,6 +81,71 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
     }
 
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+fn trust_store(path: &Path) -> Result<rustls::RootCertStore, Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path)? {
+        roots.add(cert?)?;
+    }
+    if roots.is_empty() {
+        return Err(format!("no CA certificates in {}", path.display()).into());
+    }
+    Ok(roots)
+}
+
+fn transport_config(cc: CongestionController, max_paths: u32) -> Result<TransportConfig, Error> {
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(INITIAL_MTU)
+        .max_idle_timeout(Some(Duration::from_secs(120).try_into()?))
+        .receive_window(VarInt::from_u32(8 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
+        .datagram_receive_buffer_size(Some(1024 * 1024))
+        .datagram_send_buffer_size(1024 * 1024)
+        .congestion_controller_factory(cc.factory());
+
+    if max_paths > 1 {
+        transport
+            .max_concurrent_multipath_paths(max_paths)
+            .default_path_keep_alive_interval(Some(Duration::from_secs(1)))
+            .default_path_max_idle_timeout(Some(Duration::from_secs(3)));
+    }
+
+    Ok(transport)
+}
+
+pub fn client_config(args: &ClientArgs, max_paths: u32) -> Result<noq::ClientConfig, Error> {
+    let provider = crypto_provider(&args.tunnel_tls_group)?;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(trust_store(&args.relay_ca)?);
+    let mut tls = match (&args.client_cert, &args.client_key) {
+        (Some(cert), Some(key)) => builder.with_client_auth_cert(
+            CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?,
+            PrivateKeyDer::from_pem_file(key)?,
+        )?,
+        _ => builder.with_no_client_auth(),
+    };
+    tls.alpn_protocols.push(b"h3".to_vec());
+    if args.log_keys {
+        tls.key_log = Arc::new(TlsKeyLog::open(Path::new("./tls-client.key"))?);
+        tracing::warn!("TLS key logging is enabled. Secrets can decrypt captured client traffic.");
+    }
+    let mut transport = transport_config(args.cc, max_paths)?;
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    if args.substrate == Substrate::Reliable {
+        transport.datagram_receive_buffer_size(None);
+    }
+    if args.qlog {
+        fs::create_dir_all("client-qlog")?;
+        transport.qlog_from_path("client-qlog", "outer");
+    }
+    let mut config = noq::ClientConfig::new(Arc::new(
+        noq::crypto::rustls::QuicClientConfig::try_from(tls)?,
+    ));
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

@@ -1,6 +1,8 @@
 **/target
 **/*.*qlog
 /qlog/
+/client-qlog/
+/tls-client.key
 /secrets/
 .idea/
 results/
