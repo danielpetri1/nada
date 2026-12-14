@@ -38,11 +38,13 @@ an address first.
 | Corporate | `203.0.113.0/24` | `203.0.113.100` | `192.0.2.200/32` |
 
 Reserve both offered addresses on their LANs. In
-`--connect-ip-site TUN=LOCAL_CIDR,REMOTE_CIDR`, the first address is the
+`--connect-ip TUN=LOCAL_CIDR+REMOTE_CIDR`, the first address is the
 one you offer and the second is the one you expect. Each prefix length
 describes the LAN advertised with that address. Reverse the pair on the
 other gateway. The current profile supports one pair of disjoint IPv4 or
-IPv6 LANs per listener. The two sides must agree on both assignments and
+IPv6 LANs per listener. To serve remote-access clients on the same relay,
+repeat `--connect-ip` with a separate TUN or use a comma-separated list in
+`RELAY_CONNECT_IP`. The two gateways must agree on both assignments and
 ranges. An unexpected or withdrawn assignment or route ends the tunnel.
 No received route changes the kernel routing table.
 
@@ -61,7 +63,7 @@ sudo sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.lan0.proxy_arp=1
 nada relay --listen 198.51.100.2:443 \
     --cert certs/relay-cert.pem --key certs/relay-key.pem \
     --client-ca certs/branch-ca.pem --substrate reliable \
-    --connect-ip-site 'nada-ip0=203.0.113.100/24,192.0.2.200/24'
+    --connect-ip 'nada-ip0=203.0.113.100/24+192.0.2.200/24'
 ```
 
 ### Branch gateway
@@ -80,7 +82,7 @@ nada client --bind 198.51.100.1:0 --relay 198.51.100.2:443 \
     --relay-name relay.example --relay-ca certs/relay-ca.pem \
     --client-cert certs/branch-cert.pem --client-key certs/branch-key.pem \
     --substrate reliable \
-    --connect-ip-site 'nada-ip0=192.0.2.200/24,203.0.113.100/24'
+    --connect-ip 'nada-ip0=192.0.2.200/24+203.0.113.100/24'
 ```
 
 ### Check the routes in both directions

@@ -84,38 +84,6 @@ pub struct RelayArgs {
     #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..).map(Duration::from_secs))]
     pub connect_timeout: Duration,
 
-    /// Allowed destination ports. Repeat the flag or separate ports with commas. An empty value allows every port.
-    #[arg(
-        long = "connect-port",
-        env = "RELAY_CONNECT_PORTS",
-        value_name = "PORTS",
-        default_value = "53,80,443"
-    )]
-    pub connect_ports: Vec<ConnectPorts>,
-
-    /// Attach an existing Linux TUN and assign its peer address(es) to one CONNECT-IP session. Repeat per interface.
-    #[arg(
-        long,
-        env = "RELAY_CONNECT_IP",
-        value_name = "TUN=PEER[+PEER]",
-        value_delimiter = ','
-    )]
-    pub connect_ip: Vec<Interface>,
-
-    /// Route two LANs over /corp. Each CIDR names the address reserved for the opposite gateway.
-    #[arg(long, env = "RELAY_CONNECT_IP_SITE", value_name = "TUN=LOCAL_CIDR,REMOTE_CIDR", value_parser = site_interface)]
-    pub connect_ip_site: Option<Interface>,
-
-    /// Attach an existing Linux TAP to one CONNECT-Ethernet session. Repeat per interface.
-    #[arg(
-        long,
-        env = "RELAY_CONNECT_ETHERNET",
-        value_name = "TAP",
-        value_delimiter = ',',
-        value_parser = tap_interface
-    )]
-    pub connect_ethernet: Vec<Interface>,
-
     /// Log verbosity.
     #[arg(long, visible_alias = "loglevel", default_value = "info", value_parser = ["off", "info", "debug", "trace"])]
     pub log_level: String,
@@ -127,11 +95,45 @@ pub struct RelayArgs {
     /// Write per-connection QUIC traces to the checkout's qlog/ directory.
     #[arg(long)]
     pub qlog: bool,
+
+    #[command(flatten, next_help_heading = "Tunnels (enable one or more)")]
+    pub tunnels: RelayTunnels,
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+#[group(required = true, multiple = true)]
+pub struct RelayTunnels {
+    /// Enable CONNECT-UDP for these destination ports. Repeat, separate with commas, or use "all".
+    #[arg(long = "connect-udp", env = "RELAY_CONNECT_UDP", value_name = "PORTS")]
+    pub udp: Vec<ConnectPorts>,
+
+    /// Enable CONNECT (TCP) for these destination ports. Repeat, separate with commas, or use "all".
+    #[arg(long = "connect-tcp", env = "RELAY_CONNECT_TCP", value_name = "PORTS")]
+    pub tcp: Vec<ConnectPorts>,
+
+    /// Enable CONNECT-IP on a Linux TUN. Use PEER[+PEER] for remote access or LOCAL_CIDR+REMOTE_CIDR for two LANs. Repeat per interface.
+    #[arg(
+        long = "connect-ip",
+        env = "RELAY_CONNECT_IP",
+        value_name = "TUN=ADDRESSES",
+        value_delimiter = ','
+    )]
+    pub ip: Vec<Interface>,
+
+    /// Attach an existing Linux TAP to one CONNECT-Ethernet session. Repeat per interface.
+    #[arg(
+        long = "connect-ethernet",
+        env = "RELAY_CONNECT_ETHERNET",
+        value_name = "TAP",
+        value_delimiter = ',',
+        value_parser = tap_interface
+    )]
+    pub ethernet: Vec<Interface>,
 }
 
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("tunnel").required(true)
-    .args(["connect_tcp", "connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"])))]
+    .args(["connect_udp", "connect_tcp", "connect_ip", "connect_ethernet"])))]
 pub struct ClientArgs {
     /// Local QUIC socket. Use a wildcard address for multiple source IPs.
     #[arg(long)]
@@ -164,7 +166,7 @@ pub struct ClientArgs {
     #[arg(
         long,
         requires = "connect_tcp",
-        conflicts_with_all = ["connect_udp", "connect_ip", "connect_ip_site", "connect_ethernet"],
+        conflicts_with_all = ["connect_udp", "connect_ip", "connect_ethernet"],
         value_name = "IP:PORT",
         default_value_if("connect_tcp", ArgPredicate::IsPresent, DEFAULT_LOCAL_PROXY_ADDRESS)
     )]
@@ -176,17 +178,14 @@ pub struct ClientArgs {
     #[arg(
         long,
         requires = "connect_udp",
-        conflicts_with_all = ["connect_tcp", "connect_ip", "connect_ip_site", "connect_ethernet"],
+        conflicts_with_all = ["connect_tcp", "connect_ip", "connect_ethernet"],
         value_name = "IP:PORT",
         default_value_if("connect_udp", ArgPredicate::IsPresent, DEFAULT_LOCAL_PROXY_ADDRESS)
     )]
     pub udp_listen: Option<SocketAddr>,
-    /// Request the preconfigured remote-access address(es) on a Linux TUN.
-    #[arg(long, value_name = "TUN=ADDRESS[+ADDRESS]")]
+    /// Use a Linux TUN with ADDRESS[+ADDRESS] for remote access or LOCAL_CIDR+REMOTE_CIDR for two LANs.
+    #[arg(long, value_name = "TUN=ADDRESSES")]
     pub connect_ip: Option<Interface>,
-    /// Route two LANs over /corp. Each CIDR names the address reserved for the opposite gateway.
-    #[arg(long, value_name = "TUN=LOCAL_CIDR,REMOTE_CIDR", value_parser = site_interface)]
-    pub connect_ip_site: Option<Interface>,
     /// Attach an existing Linux TAP, optionally bridged to a LAN.
     #[arg(long, value_name = "TAP", value_parser = tap_interface)]
     pub connect_ethernet: Option<Interface>,
@@ -243,23 +242,20 @@ fn tap_interface(value: &str) -> Result<Interface, &'static str> {
     })
 }
 
-fn site_interface(value: &str) -> Result<Interface, &'static str> {
-    let (name, sites) = value
-        .split_once('=')
-        .ok_or("expected TUN=LOCAL_CIDR,REMOTE_CIDR")?;
-    let site = sites.parse::<crate::packet::ip::Site>()?;
-    Ok(Interface {
-        name: interface_name(name)?,
-        peers: vec![site.local.address],
-        site: Some(site),
-    })
-}
-
 impl FromStr for Interface {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (name, values) = value.split_once('=').ok_or("expected TUN=PEER[+PEER]")?;
+        let (name, values) = value.split_once('=').ok_or("expected TUN=ADDRESSES")?;
+        let name = interface_name(name)?;
+        if values.contains('/') {
+            let site = values.parse::<crate::packet::ip::Site>()?;
+            return Ok(Self {
+                name,
+                peers: vec![site.local.address],
+                site: Some(site),
+            });
+        }
         let mut peers: Vec<IpAddr> = Vec::new();
         for value in values.split('+') {
             let peer: IpAddr = value
@@ -281,23 +277,30 @@ impl FromStr for Interface {
         // RFC 9484 §4.7.3 requires IPv4 routes before IPv6 routes.
         peers.sort_unstable();
         Ok(Self {
-            name: interface_name(name)?,
+            name,
             peers,
             site: None,
         })
     }
 }
 
-impl RelayArgs {
+impl RelayTunnels {
+    pub fn remote_access(&self) -> impl Iterator<Item = &Interface> {
+        self.ip.iter().filter(|tun| tun.site.is_none())
+    }
+
+    pub fn sites(&self) -> impl Iterator<Item = &Interface> {
+        self.ip.iter().filter(|tun| tun.site.is_some())
+    }
+
     pub fn validate_interfaces(&self) -> Result<(), &'static str> {
+        // All site requests use /corp, so there is no way to select among multiple pairs.
+        if self.sites().count() > 1 {
+            return Err("only one site-to-site CONNECT-IP interface is supported per listener");
+        }
         let mut names = HashSet::new();
         let mut peers = HashSet::new();
-        for interface in self
-            .connect_ip
-            .iter()
-            .chain(&self.connect_ip_site)
-            .chain(&self.connect_ethernet)
-        {
+        for interface in self.ip.iter().chain(&self.ethernet) {
             if !names.insert(&interface.name) {
                 return Err(
                     "each CONNECT-IP or CONNECT-Ethernet tunnel needs a distinct interface",
@@ -367,22 +370,15 @@ impl FromStr for ConnectPorts {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty() {
+        if value == "all" {
             return Ok(Self::All);
         }
-        let mut all = false;
-        let mut ports = Vec::new();
-        for entry in value.split(',') {
-            if entry == "all" {
-                all = true;
-            } else {
-                let port = entry.parse::<NonZeroU16>().map_err(|_| {
-                    "expected ports from 1 to 65535, or an empty value to allow every port"
-                })?;
-                ports.push(port);
-            }
-        }
-        Ok(if all { Self::All } else { Self::Only(ports) })
+        value
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map(Self::Only)
+            .map_err(|_| "expected ports from 1 to 65535 or 'all'")
     }
 }
 
@@ -398,9 +394,13 @@ impl ConnectPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{CommandFactory, FromArgMatches};
 
     fn parse_relay(options: &[&str]) -> Result<RelayArgs, clap::Error> {
-        let Command::Relay(args) = Cli::try_parse_from(
+        // A sourced env.sh must not enable extra tunnels in CLI-only tests.
+        let command =
+            Cli::command().mut_subcommand("relay", |cmd| cmd.mut_args(|arg| arg.env(None)));
+        let matches = command.try_get_matches_from(
             [
                 "nada",
                 "relay",
@@ -411,28 +411,28 @@ mod tests {
             ]
             .into_iter()
             .chain(options.iter().copied()),
-        )?
-        .command
-        else {
+        )?;
+        let Command::Relay(args) = Cli::from_arg_matches(&matches)?.command else {
             unreachable!()
         };
         Ok(*args)
     }
 
-    fn allows(args: &RelayArgs, port: u16) -> bool {
-        args.connect_ports.iter().any(|rule| rule.allows(port))
-    }
-
     #[test]
     fn relay_substrate_defaults_to_auto_and_accepts_explicit_modes() {
-        assert_eq!(parse_relay(&[]).unwrap().substrate, Substrate::Auto);
+        assert_eq!(
+            parse_relay(&["--connect-udp", "53"]).unwrap().substrate,
+            Substrate::Auto
+        );
         for (value, substrate) in [
             ("auto", Substrate::Auto),
             ("reliable", Substrate::Reliable),
             ("unreliable", Substrate::Unreliable),
         ] {
             assert_eq!(
-                parse_relay(&["--substrate", value]).unwrap().substrate,
+                parse_relay(&["--connect-udp", "53", "--substrate", value])
+                    .unwrap()
+                    .substrate,
                 substrate
             );
             assert_eq!(substrate.to_string(), value);
@@ -442,18 +442,20 @@ mod tests {
     #[test]
     fn connect_timeout_is_a_positive_number_of_seconds() {
         assert_eq!(
-            parse_relay(&[]).unwrap().connect_timeout,
+            parse_relay(&["--connect-tcp", "443"])
+                .unwrap()
+                .connect_timeout,
             Duration::from_secs(10)
         );
         assert_eq!(
-            parse_relay(&["--connect-timeout", "3"])
+            parse_relay(&["--connect-tcp", "443", "--connect-timeout", "3"])
                 .unwrap()
                 .connect_timeout,
             Duration::from_secs(3)
         );
         for value in ["0", "-1", "1.5", "1s"] {
             assert!(
-                parse_relay(&["--connect-timeout", value]).is_err(),
+                parse_relay(&["--connect-tcp", "443", "--connect-timeout", value]).is_err(),
                 "{value}"
             );
         }
@@ -466,9 +468,9 @@ mod tests {
             "tun0=192.0.2.2+2001:db8::2,tun1=2001:db8::3",
         ])
         .unwrap();
-        assert_eq!(relay.connect_ip[0].peers.len(), 2);
+        assert_eq!(relay.tunnels.ip[0].peers.len(), 2);
         assert_eq!(
-            relay.connect_ip[1].peers,
+            relay.tunnels.ip[1].peers,
             ["2001:db8::3".parse::<IpAddr>().unwrap()]
         );
         for entry in [
@@ -478,9 +480,47 @@ mod tests {
             "tun0=::ffff:192.0.2.2",
             "tun0=ff02::1",
             "tun0=192.0.2.2+192.0.2.3",
+            "tun0=192.0.2.2/24",
+            "tun0=192.0.2.2/24+203.0.113.1",
+            "tun0=192.0.2.2+203.0.113.1/24",
+            "tun0=192.0.2.2/24,203.0.113.1/24",
+            "tun0=192.0.2.2/24+203.0.113.1/24+198.51.100.1/24",
         ] {
             assert!(parse_relay(&["--connect-ip", entry]).is_err(), "{entry}");
         }
+    }
+
+    #[test]
+    fn remote_access_and_site_requests_use_separate_tuns() {
+        let relay = parse_relay(&[
+            "--connect-ip",
+            "site0=203.0.113.100/24+192.0.2.200/24,tun0=192.0.2.1",
+            "--connect-ip",
+            "tun1=2001:db8::1",
+        ])
+        .unwrap();
+        let tunnels = &relay.tunnels;
+        let access: Vec<_> = tunnels
+            .remote_access()
+            .map(|tun| tun.name.as_str())
+            .collect();
+        assert_eq!(access, ["tun0", "tun1"]);
+        let site = tunnels.sites().next().unwrap();
+        assert_eq!(site.name, "site0");
+        assert_eq!(site.peers, ["203.0.113.100".parse::<IpAddr>().unwrap()]);
+        assert!(tunnels.tcp.is_empty() && tunnels.udp.is_empty());
+
+        let two_sites = parse_relay(&[
+            "--connect-ip",
+            "tun0=192.0.2.1/24+203.0.113.1/24",
+            "--connect-ip",
+            "tun1=2001:db8:1::1/64+2001:db8:2::1/64",
+        ])
+        .unwrap();
+        assert_eq!(
+            two_sites.tunnels.validate_interfaces(),
+            Err("only one site-to-site CONNECT-IP interface is supported per listener")
+        );
     }
 
     #[test]
@@ -490,10 +530,11 @@ mod tests {
             &["--connect-ethernet", "tap0", "--connect-ethernet", "tap1"][..],
         ] {
             let relay = parse_relay(options).unwrap();
-            let names: Vec<_> = relay.connect_ethernet.iter().map(|tap| &tap.name).collect();
+            let names: Vec<_> = relay.tunnels.ethernet.iter().map(|tap| &tap.name).collect();
             assert_eq!(names, ["tap0", "tap1"]);
             assert!(relay
-                .connect_ethernet
+                .tunnels
+                .ethernet
                 .iter()
                 .all(|tap| tap.peers.is_empty()));
         }
@@ -504,7 +545,6 @@ mod tests {
             );
         }
 
-        assert!(parse_relay(&[]).unwrap().validate_interfaces().is_ok());
         for options in [
             &["--connect-ethernet", "tap0,tap0"][..],
             &[
@@ -515,40 +555,54 @@ mod tests {
             ][..],
         ] {
             assert_eq!(
-                parse_relay(options).unwrap().validate_interfaces(),
+                parse_relay(options).unwrap().tunnels.validate_interfaces(),
                 Err("each CONNECT-IP or CONNECT-Ethernet tunnel needs a distinct interface")
             );
         }
     }
 
     #[test]
-    fn relay_rejects_the_removed_reliable_flag() {
+    fn relay_requires_an_enabled_tunnel_and_rejects_removed_flags() {
         assert_eq!(
-            parse_relay(&["--reliable"]).unwrap_err().kind(),
-            clap::error::ErrorKind::UnknownArgument
+            parse_relay(&[]).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
         );
+        for flag in ["--reliable", "--connect-port", "--connect-ip-site"] {
+            assert_eq!(
+                parse_relay(&[flag]).unwrap_err().kind(),
+                clap::error::ErrorKind::UnknownArgument
+            );
+        }
     }
 
     #[test]
-    fn relay_ports_are_explicit_and_replace_defaults() {
-        let default = parse_relay(&[]).unwrap();
-        assert_eq!(default.listen, "[::1]:443".parse::<SocketAddr>().unwrap());
-        assert_eq!(
-            default.connect_ports,
-            ["53,80,443".parse::<ConnectPorts>().unwrap()]
-        );
-
+    fn relay_port_lists_are_independent_and_repeatable() {
         for options in [
-            &["--connect-port", "53", "--connect-port", "8443"][..],
-            &["--connect-port", "53,8443"][..],
+            &[
+                "--connect-udp",
+                "53",
+                "--connect-udp",
+                "8443",
+                "--connect-tcp",
+                "443",
+            ][..],
+            &["--connect-udp", "53,8443", "--connect-tcp", "443"][..],
         ] {
-            let custom = parse_relay(options).unwrap();
-            assert!(allows(&custom, 53));
-            assert!(allows(&custom, 8443));
-            assert!(!allows(&custom, 443));
+            let relay = parse_relay(options).unwrap();
+            assert_eq!(relay.listen, "[::1]:443".parse::<SocketAddr>().unwrap());
+            let udp = &relay.tunnels.udp;
+            assert!(udp.iter().any(|rule| rule.allows(53)));
+            assert!(udp.iter().any(|rule| rule.allows(8443)));
+            assert!(!udp.iter().any(|rule| rule.allows(443)));
+            assert_eq!(relay.tunnels.tcp, ["443".parse().unwrap()]);
+            assert!(relay.tunnels.validate_interfaces().is_ok());
         }
+    }
 
+    #[test]
+    fn both_protocols_require_valid_ports_or_explicit_all() {
         for value in [
+            "",
             "0",
             "65536",
             "-1",
@@ -562,27 +616,22 @@ mod tests {
             ",53",
             "53,,443",
         ] {
-            assert!(parse_relay(&["--connect-port", value]).is_err(), "{value}");
+            for flag in ["--connect-udp", "--connect-tcp"] {
+                assert!(parse_relay(&[flag, value]).is_err(), "{flag} {value}");
+            }
         }
-    }
-
-    #[test]
-    fn an_explicitly_empty_port_list_allows_all_ports() {
-        for value in ["", "all"] {
-            let all = parse_relay(&["--connect-port", value]).unwrap();
-            assert_eq!(all.connect_ports, [ConnectPorts::All]);
-            assert!((1..=u16::MAX).all(|port| allows(&all, port)));
-            assert!(!allows(&all, 0));
+        let udp = parse_relay(&["--connect-udp", "all"]).unwrap().tunnels;
+        let tcp = parse_relay(&["--connect-tcp", "all"]).unwrap().tunnels;
+        assert!(udp.tcp.is_empty() && tcp.udp.is_empty());
+        for rules in [udp.udp, tcp.tcp] {
+            assert_eq!(rules, [ConnectPorts::All]);
+            assert!((1..=u16::MAX).all(|port| rules[0].allows(port)));
+            assert!(!rules[0].allows(0));
         }
-
-        let restricted = parse_relay(&["--connect-port", "443"]).unwrap();
-        assert!(allows(&restricted, 443));
-        assert!(!allows(&restricted, 4432));
     }
 
     #[test]
     fn relay_cc_defaults_to_bbr3() {
-        use clap::CommandFactory;
         use noq::congestion::Bbr3;
         use std::time::Instant;
 
@@ -593,7 +642,7 @@ mod tests {
             .find(|a| a.get_id() == "cc")
             .unwrap();
         assert_eq!(cc_arg.get_default_values(), ["bbr3"]);
-        let args = parse_relay(&["--cc", "bbr3"]).unwrap();
+        let args = parse_relay(&["--connect-udp", "443", "--cc", "bbr3"]).unwrap();
         assert!(args
             .cc
             .factory()

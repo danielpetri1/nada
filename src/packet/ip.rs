@@ -244,8 +244,8 @@ impl FromStr for Site {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (local, remote) = value
-            .split_once(',')
-            .ok_or("expected LOCAL_CIDR,REMOTE_CIDR")?;
+            .split_once('+')
+            .ok_or("expected LOCAL_CIDR+REMOTE_CIDR")?;
         let (local, remote) = (local.parse::<Lan>()?, remote.parse::<Lan>()?);
         if local.address.is_ipv4() != remote.address.is_ipv4()
             || (local.first <= remote.last && remote.first <= local.last)
@@ -525,16 +525,11 @@ mod site_tests {
         capsules::{Capsule, CapsuleDeframer},
     };
 
-    const BRANCH: &str = "192.0.2.200/24,203.0.113.100/24";
-    const CORPORATE: &str = "203.0.113.100/24,192.0.2.200/24";
+    const BRANCH: &str = "192.0.2.200/24+203.0.113.100/24";
+    const CORPORATE: &str = "203.0.113.100/24+192.0.2.200/24";
 
     fn interface(sites: &str) -> Interface {
-        let site: Site = sites.parse().unwrap();
-        Interface {
-            name: "tun0".into(),
-            peers: vec![site.local.address],
-            site: Some(site),
-        }
+        format!("tun0={sites}").parse().unwrap()
     }
 
     #[test]
@@ -626,7 +621,7 @@ mod site_tests {
 
     #[test]
     fn ipv6_site_ranges_are_inclusive_and_controls_can_arrive_in_either_order() {
-        let link = interface("2001:db8:1::100/64,2001:db8:2::200/65");
+        let link = interface("2001:db8:1::100/64+2001:db8:2::200/65");
         let remote = &link.site.as_ref().unwrap().remote;
         assert_eq!(
             remote.last,
@@ -655,15 +650,15 @@ mod site_tests {
     #[test]
     fn invalid_site_configuration_is_rejected() {
         for value in [
-            "192.0.2.2/0,203.0.113.2/24",
-            "192.0.2.1/24,192.0.2.129/25",
-            "192.0.2.0/24,203.0.113.1/24",
-            "192.0.2.255/24,203.0.113.1/24",
-            "192.0.2.2/24,2001:db8::1/64",
-            "192.0.2.1/33,203.0.113.2/24",
-            "fe80::2/64,2001:db8::1/64",
+            "192.0.2.2/0+203.0.113.2/24",
+            "192.0.2.1/24+192.0.2.129/25",
+            "192.0.2.0/24+203.0.113.1/24",
+            "192.0.2.255/24+203.0.113.1/24",
+            "192.0.2.2/24+2001:db8::1/64",
+            "192.0.2.1/33+203.0.113.2/24",
+            "fe80::2/64+2001:db8::1/64",
             "192.0.2.2/24",
-            "192.0.2.2,203.0.113.2",
+            "192.0.2.2+203.0.113.2",
         ] {
             assert!(value.parse::<Site>().is_err(), "{value}");
         }

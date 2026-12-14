@@ -6,7 +6,7 @@ mod tcp;
 mod udp;
 
 use crate::{
-    args::{ConnectPorts, RelayArgs},
+    args::{RelayArgs, RelayTunnels},
     destination::{masque_target, tcp_target, usable_address, Destination},
     dgrams::{DatagramDrops, DatagramRouter},
     h3_noq::{self, RequestControl},
@@ -78,9 +78,9 @@ fn heartbeat_interval() -> time::Interval {
 }
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
-    args.validate_interfaces()?;
+    args.tunnels.validate_interfaces()?;
     if args.client_ca.is_none()
-        && (args.connect_ip_site.is_some() || !args.connect_ethernet.is_empty())
+        && (args.tunnels.sites().next().is_some() || !args.tunnels.ethernet.is_empty())
     {
         tracing::warn!("LAN access without client authentication. Use --client-ca to restrict access to trusted gateways.");
     }
@@ -288,7 +288,8 @@ async fn serve_request(
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
-    let destination = match request_target(&request, &relay.args.connect_ports) {
+    let tunnels = &relay.args.tunnels;
+    let destination = match request_target(&request, tunnels) {
         Ok(destination) => destination,
         Err(status) => {
             reply(&mut send, &mut receive, status, None).await?;
@@ -315,13 +316,13 @@ async fn serve_request(
                     udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
                 }
                 RequestTarget::Ip => {
-                    packet::forward(&relay.args.connect_ip, &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(tunnels.remote_access(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
                 }
                 RequestTarget::Site => {
-                    packet::forward(relay.args.connect_ip_site.as_slice(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(tunnels.sites(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
                 }
                 RequestTarget::Ethernet => {
-                    packet::forward(&relay.args.connect_ethernet, &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
+                    packet::forward(tunnels.ethernet.iter(), &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
                 }
             }
         } => result,
@@ -447,7 +448,7 @@ enum RequestTarget {
 
 fn request_target(
     request: &Request<()>,
-    ports: &[ConnectPorts],
+    tunnels: &RelayTunnels,
 ) -> Result<RequestTarget, StatusCode> {
     let uri = request.uri();
     let protocol = request.extensions().get::<Protocol>();
@@ -495,10 +496,13 @@ fn request_target(
         Some(_) => return Err(StatusCode::METHOD_NOT_ALLOWED),
     }
     .ok_or(StatusCode::BAD_REQUEST)?;
-    if let RequestTarget::Tcp(destination) | RequestTarget::Udp(destination) = &target {
-        if !ports.iter().any(|rule| rule.allows(destination.port())) {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    let (destination, ports) = match &target {
+        RequestTarget::Tcp(destination) => (destination, &tunnels.tcp),
+        RequestTarget::Udp(destination) => (destination, &tunnels.udp),
+        RequestTarget::Ip | RequestTarget::Site | RequestTarget::Ethernet => return Ok(target),
+    };
+    if !ports.iter().any(|rule| rule.allows(destination.port())) {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(target)
 }
@@ -556,26 +560,71 @@ mod tests {
     }
 
     #[test]
-    fn connect_uses_authority_and_checks_port_policy() {
-        let request = request("dns.example:443", None);
-        let allowed = ["443".parse().unwrap()];
-        let denied = ["53".parse().unwrap()];
+    fn tcp_and_udp_check_separate_port_lists_before_resolution() {
+        let tunnels = RelayTunnels {
+            tcp: vec!["443".parse().unwrap()],
+            udp: vec!["53".parse().unwrap()],
+            ..Default::default()
+        };
+        let tcp = request("dns.example:443", None);
+        let udp = request(
+            "https://relay.example/.well-known/masque/udp/dns.example/53/",
+            Some(Protocol::CONNECT_UDP),
+        );
         assert_eq!(
-            request_target(&request, &allowed),
+            request_target(&tcp, &tunnels),
             Ok(RequestTarget::Tcp(Destination::Hostname {
                 host: "dns.example".into(),
                 port: 443
             }))
         );
+        assert!(matches!(
+            request_target(&udp, &tunnels),
+            Ok(RequestTarget::Udp(_))
+        ));
+        for req in [
+            request("192.0.2.1:53", None),
+            request("dns.example:53", None),
+            request(
+                "https://relay.example/.well-known/masque/udp/192.0.2.1/443/",
+                Some(Protocol::CONNECT_UDP),
+            ),
+            request(
+                "https://relay.example/.well-known/masque/udp/dns.example/443/",
+                Some(Protocol::CONNECT_UDP),
+            ),
+        ] {
+            assert_eq!(request_target(&req, &tunnels), Err(StatusCode::FORBIDDEN));
+        }
+        let udp_only = RelayTunnels {
+            udp: vec!["all".parse().unwrap()],
+            ..Default::default()
+        };
+        let tcp_only = RelayTunnels {
+            tcp: vec!["all".parse().unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(request_target(&tcp, &udp_only), Err(StatusCode::FORBIDDEN));
+        assert_eq!(request_target(&udp, &tcp_only), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn connect_ip_site_uses_its_own_path() {
         assert_eq!(
-            request_target(&request, &denied),
-            Err(StatusCode::FORBIDDEN)
+            request_target(
+                &request("https://relay.example/corp", Some(Protocol::CONNECT_IP)),
+                &RelayTunnels::default()
+            ),
+            Ok(RequestTarget::Site)
         );
     }
 
     #[test]
     fn extended_connect_matches_the_protocol_and_path() {
-        let allowed = [ConnectPorts::All];
+        let allowed = RelayTunnels {
+            udp: vec!["53".parse().unwrap()],
+            ..Default::default()
+        };
         let uri = "https://relay.example/.well-known/masque/udp/192.0.2.1/53/";
         let udp = request(uri, Some(Protocol::CONNECT_UDP));
         assert_eq!(
@@ -599,12 +648,18 @@ mod tests {
         for path in ["ip", "ip/*/*/", "ip/%2A/%2a/"] {
             let uri = format!("https://relay.example/.well-known/masque/{path}");
             let req = request(&uri, Some(Protocol::CONNECT_IP));
-            assert_eq!(request_target(&req, &[]), Ok(RequestTarget::Ip));
+            assert_eq!(
+                request_target(&req, &RelayTunnels::default()),
+                Ok(RequestTarget::Ip)
+            );
         }
         for path in ["ip/192.0.2.1/*/", "ip/*/17/", "ipx", "ip/*/*/?id=1"] {
             let uri = format!("https://relay.example/.well-known/masque/{path}");
             assert_eq!(
-                request_target(&request(&uri, Some(Protocol::CONNECT_IP)), &[]),
+                request_target(
+                    &request(&uri, Some(Protocol::CONNECT_IP)),
+                    &RelayTunnels::default()
+                ),
                 Err(StatusCode::BAD_REQUEST)
             );
         }
@@ -614,7 +669,7 @@ mod tests {
     fn connect_ethernet_accepts_the_well_known_path() {
         let target = |path: &str, protocol| {
             let uri = format!("https://relay.example/.well-known/masque/{path}");
-            request_target(&request(&uri, Some(protocol)), &[])
+            request_target(&request(&uri, Some(protocol)), &RelayTunnels::default())
         };
         for path in ["ethernet/", "ethernet"] {
             assert_eq!(
@@ -639,7 +694,7 @@ mod tests {
                     "http://relay.example/.well-known/masque/ethernet/",
                     Some(Protocol::CONNECT_ETHERNET)
                 ),
-                &[]
+                &RelayTunnels::default()
             ),
             Err(StatusCode::BAD_REQUEST)
         );
@@ -655,7 +710,7 @@ mod tests {
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         assert_eq!(
-            request_target(&request, &[ConnectPorts::All]),
+            request_target(&request, &RelayTunnels::default()),
             Err(StatusCode::BAD_REQUEST)
         );
     }

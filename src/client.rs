@@ -47,7 +47,11 @@ impl ClientArgs {
             )
         } else if self.connect_ethernet.is_some() {
             (Protocol::CONNECT_ETHERNET, ETHERNET_PATH.to_owned())
-        } else if self.connect_ip_site.is_some() {
+        } else if self
+            .connect_ip
+            .as_ref()
+            .is_some_and(|tun| tun.site.is_some())
+        {
             (Protocol::CONNECT_IP, SITE_PATH.to_owned())
         } else {
             (
@@ -163,7 +167,6 @@ impl<'a> Local<'a> {
         let interface = args
             .connect_ip
             .as_ref()
-            .or(args.connect_ip_site.as_ref())
             .or(args.connect_ethernet.as_ref())
             .ok_or("missing interface")?;
         Ok(Self::Packet(Link::attach(interface, Role::Client)?))
@@ -456,7 +459,7 @@ mod tests {
     fn selects_only_the_requested_tunnel_and_path() {
         for (args, protocol, path) in [
             (
-                &["--connect-ip-site", "tun0=192.0.2.200/24,203.0.113.100/24"][..],
+                &["--connect-ip", "tun0=192.0.2.200/24+203.0.113.100/24"][..],
                 Protocol::CONNECT_IP,
                 "/corp",
             ),
@@ -492,8 +495,8 @@ mod tests {
                 "tun0=192.0.2.2",
             ],
             &[
-                "--connect-ip-site",
-                "tun0=192.0.2.2/24,203.0.113.2/24",
+                "--connect-ip",
+                "tun0=192.0.2.2/24+203.0.113.2/24",
                 "--connect-ip",
                 "tun1=192.0.2.2",
             ],

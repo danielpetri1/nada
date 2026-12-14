@@ -61,12 +61,25 @@ Copy the environment template from the repository root:
 cp env-examples.sh env.sh
 ```
 
-Edit `env.sh` for your deployment, setting:
+Set `RELAY_CERT` and `RELAY_KEY` in `env.sh` to the paths of your certificate
+chain and private key. The template uses `RELAY_PORT` to build the listen
+address `RELAY_ADDRESS`, which defaults to `[::1]:443`.
 
-- `RELAY_PORT` to the listen port and `RELAY_ADDRESS` to the full bind address, such as `[::1]:${RELAY_PORT}`.
-- `RELAY_CONNECT_PORTS` to the allowed destination ports. Defaults are `53,80,443`. Set `RELAY_CONNECT_PORTS=""`
-  to allow every destination port.
-- `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate chain and private key.
+Enable at least one tunnel on the relay. Each flag overrides its corresponding
+environment variable. A tunnel stays disabled when both are absent.
+
+| Relay flag | Environment variable | Example value |
+| --- | --- | --- |
+| `--connect-udp` | `RELAY_CONNECT_UDP` | `53,443` |
+| `--connect-tcp` | `RELAY_CONNECT_TCP` | `80,443` |
+| `--connect-ip` | `RELAY_CONNECT_IP` | `tun0=192.0.2.11` or `tun0=192.0.2.200/24+203.0.113.100/24` |
+| `--connect-ethernet` | `RELAY_CONNECT_ETHERNET` | `tap0` |
+
+The template enables UDP and TCP on destination ports `53,80,443` each.
+Repeat a flag or separate ports with commas. Use `all` for every nonzero
+port. Empty values are invalid. These lists do not filter traffic inside
+IP or Ethernet tunnels. For an IP-only or Ethernet-only relay, leave both
+port variables unset.
 
 Install `nada` with `bash build.sh`. Then load the settings into your shell and start the relay:
 

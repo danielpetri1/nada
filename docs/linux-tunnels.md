@@ -10,7 +10,10 @@ advertises the address range covered by `::/0`. The client setup adds a host rou
 
 For routed or bridged LANs and mutual TLS, see [site-to-site VPNs](site-to-site.md).
 
-`--connect-ip "TUN=ADDRESS"` entries name the TUN device and the address used by the client.
+Use `--connect-ip TUN=ADDRESS` for remote access. To assign one IPv4 and one IPv6
+address to the same client, join them with `+`, as in `tun0=192.0.2.11+2001:db8:18::11`.
+For [site-to-site routing](site-to-site.md#routed-lans-with-connect-ip), supply
+two CIDRs of the same address family instead.
 
 ### TUN configuration
 

@@ -16,23 +16,22 @@ use bytes::BytesMut;
 use http::StatusCode;
 use tokio::{sync::mpsc, time::Instant};
 
-fn open(interfaces: &[Interface]) -> Result<Link<'_>, StatusCode> {
-    if interfaces.is_empty() {
-        return Err(StatusCode::FORBIDDEN);
-    }
+fn open<'a>(interfaces: impl Iterator<Item = &'a Interface>) -> Result<Link<'a>, StatusCode> {
+    let mut status = StatusCode::FORBIDDEN;
     for interface in interfaces {
         match Link::attach(interface, Role::Relay) {
             Ok(link) => return Ok(link),
             Err(error) => {
+                status = StatusCode::SERVICE_UNAVAILABLE;
                 tracing::debug!(name = interface.name, %error, "Packet interface unavailable")
             }
         }
     }
-    Err(StatusCode::SERVICE_UNAVAILABLE)
+    Err(status)
 }
 
-pub async fn forward(
-    interfaces: &[Interface],
+pub async fn forward<'a>(
+    interfaces: impl Iterator<Item = &'a Interface>,
     args: &RelayArgs,
     send: &mut RequestSend,
     receive: &mut RequestRecv,
@@ -193,6 +192,20 @@ mod tests {
     };
     use futures_util::FutureExt;
     use h3::quic::StreamId;
+
+    #[test]
+    fn disabled_packet_tunnels_are_forbidden() {
+        let tunnels = crate::args::RelayTunnels::default();
+        assert_eq!(
+            open(tunnels.remote_access()).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(open(tunnels.sites()).err(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(
+            open(tunnels.ethernet.iter()).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+    }
 
     #[test]
     fn ethernet_datagrams_and_capsules_preserve_the_entire_frame() {
