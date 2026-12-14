@@ -487,7 +487,8 @@ dependencies = [
 [[package]]
 name = "h3-datagram"
 version = "0.0.3"
-source = "git+https://github.com/hyperium/h3?rev=b53d24e6f9cf9a12794a2a2f0b6cb226ef407e08#b53d24e6f9cf9a12794a2a2f0b6cb226ef407e08"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33506259bf069eb8ea1163917f9712bcb0826a8f347ea8d56eba19a3c6f00640"
 dependencies = [
  "bytes",
  "h3",
