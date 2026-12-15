@@ -63,6 +63,18 @@ struct RelayState {
     datagram_drops: DatagramDrops,
 }
 
+impl RelayState {
+    fn authorizes(&self, headers: &http::HeaderMap, client_authenticated: bool) -> bool {
+        if self.args.client_ca.is_some() && client_authenticated {
+            return true;
+        }
+        match &self.tokens {
+            Some(tokens) => tokens.authorizes(headers),
+            None => self.args.client_ca.is_none(),
+        }
+    }
+}
+
 struct RelaySession {
     id: usize,
     peer: SocketAddr,
@@ -82,8 +94,8 @@ fn heartbeat_interval() -> time::Interval {
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.tunnels.validate_interfaces()?;
-    let tokens = match &args.tokens {
-        Some(path) => Some(TokenDb::open(path.clone()).await?),
+    let tokens = match args.token_file() {
+        Some(path) => Some(TokenDb::open(path.to_owned()).await?),
         None => None,
     };
     if args.client_ca.is_none()
@@ -298,11 +310,9 @@ async fn serve_request(
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
-    if let Some(tokens) = &relay.tokens {
-        if !tokens.authorizes(request.headers()) {
-            reply(&mut send, &mut receive, StatusCode::UNAUTHORIZED, None).await?;
-            return Ok(());
-        }
+    if !relay.authorizes(request.headers(), connection.peer_identity().is_some()) {
+        reply(&mut send, &mut receive, StatusCode::UNAUTHORIZED, None).await?;
+        return Ok(());
     }
     let tunnels = &relay.args.tunnels;
     let destination = match request_target(&request, tunnels) {
@@ -571,6 +581,102 @@ async fn resolve_hostname(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_certificates_and_tokens_grant_access_independently() {
+        use crate::args::{Cli, Command};
+        use aws_lc_rs::digest::{digest, SHA256};
+        use clap::{CommandFactory, FromArgMatches};
+        use http::header::AUTHORIZATION;
+
+        let path = std::env::temp_dir().join(format!(
+            "nada-auth-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            hex::encode(digest(&SHA256, b"0000000000000000000000")).as_bytes(),
+        )
+        .unwrap();
+        let tokens = TokenDb::open(path.clone()).await;
+        std::fs::remove_file(path).unwrap();
+
+        let command =
+            Cli::command().mut_subcommand("relay", |cmd| cmd.mut_args(|arg| arg.env(None)));
+        let matches = command
+            .try_get_matches_from([
+                "nada",
+                "relay",
+                "--cert",
+                "unused",
+                "--key",
+                "unused",
+                "--connect-udp",
+                "53",
+            ])
+            .unwrap();
+        let Command::Relay(args) = Cli::from_arg_matches(&matches).unwrap().command else {
+            unreachable!()
+        };
+        let mut relay = RelayState {
+            args: *args,
+            tokens: Some(tokens.unwrap()),
+            h3_connections: AtomicU64::default(),
+            tcp_tunnels: AtomicU64::default(),
+            udp_tunnels: AtomicU64::default(),
+            ip_tunnels: AtomicU64::default(),
+            ethernet_tunnels: AtomicU64::default(),
+            datagram_drops: DatagramDrops::default(),
+        };
+        let missing = http::HeaderMap::new();
+        let mut valid = http::HeaderMap::new();
+        valid.insert(
+            AUTHORIZATION,
+            "Bearer 0000000000000000000000".parse().unwrap(),
+        );
+        let mut invalid = http::HeaderMap::new();
+        invalid.insert(
+            AUTHORIZATION,
+            "Bearer 1111111111111111111111".parse().unwrap(),
+        );
+
+        for certificates in [false, true] {
+            relay.args.client_ca = certificates.then(|| "unused-ca".into());
+            for client_authenticated in [false, true] {
+                assert!(relay.authorizes(&valid, client_authenticated));
+                for headers in [&missing, &invalid] {
+                    assert_eq!(
+                        relay.authorizes(headers, client_authenticated),
+                        certificates && client_authenticated
+                    );
+                }
+            }
+        }
+
+        relay.tokens = None;
+        for certificates in [false, true] {
+            relay.args.client_ca = certificates.then(|| "unused-ca".into());
+            for client_authenticated in [false, true] {
+                assert_eq!(
+                    relay.authorizes(&valid, client_authenticated),
+                    !certificates || client_authenticated
+                );
+                assert_eq!(
+                    relay.authorizes(&missing, client_authenticated),
+                    !certificates || client_authenticated
+                );
+            }
+        }
+    }
 
     fn request(uri: &str, protocol: Option<Protocol>) -> Request<()> {
         let mut request = Request::connect(uri).body(()).unwrap();

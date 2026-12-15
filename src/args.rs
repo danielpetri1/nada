@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,13 +65,13 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_CERT")]
     pub cert: PathBuf,
 
-    /// Require clients to present certificates signed by this CA.
+    /// Accept client certificates signed by this CA instead of bearer tokens.
     #[arg(long, env = "RELAY_CLIENT_CA")]
     pub client_ca: Option<PathBuf>,
 
-    /// Require a bearer token on every tunnel. One SHA-256 verifier per line.
-    #[arg(long, env = "RELAY_TOKENS", value_name = "FILE")]
-    pub tokens: Option<PathBuf>,
+    /// Token file with one SHA-256 verifier per line. An empty path disables token authentication.
+    #[arg(long, env = "RELAY_TOKENS", value_name = "FILE", default_value = "secrets/tokens.txt", value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
+    pub tokens: PathBuf,
 
     /// Path to the private TLS key.
     #[arg(long, env = "RELAY_KEY")]
@@ -332,6 +332,12 @@ impl TypedValueParser for AccessCodeParser {
     }
 }
 
+impl RelayArgs {
+    pub fn token_file(&self) -> Option<&Path> {
+        (!self.tokens.as_os_str().is_empty()).then_some(self.tokens.as_path())
+    }
+}
+
 impl RelayTunnels {
     pub fn remote_access(&self) -> impl Iterator<Item = &Interface> {
         self.ip.iter().filter(|tun| tun.site.is_none())
@@ -464,6 +470,19 @@ mod tests {
             unreachable!()
         };
         Ok(*args)
+    }
+
+    #[test]
+    fn relay_requires_tokens_by_default_and_only_empty_disables_them() {
+        let relay = parse_relay(&["--connect-udp", "53"]).unwrap();
+        assert_eq!(relay.token_file(), Some(Path::new("secrets/tokens.txt")));
+        let relay = parse_relay(&["--connect-udp", "53", "--tokens", ""]).unwrap();
+        assert_eq!(relay.token_file(), None);
+        let relay = parse_relay(&["--connect-udp", "53", "--tokens", "other.txt"]).unwrap();
+        assert_eq!(relay.token_file(), Some(Path::new("other.txt")));
+        let relay = parse_relay(&["--connect-udp", "53", "--client-ca", "ca.pem"]).unwrap();
+        assert_eq!(relay.token_file(), Some(Path::new("secrets/tokens.txt")));
+        assert_eq!(relay.client_ca.as_deref(), Some(Path::new("ca.pem")));
     }
 
     #[test]

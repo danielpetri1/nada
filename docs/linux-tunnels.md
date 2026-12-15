@@ -9,6 +9,8 @@ The full-tunnel example in [RFC 9484, Section 8.1](https://www.rfc-editor.org/rf
 advertises the address range covered by `::/0`. The client setup adds a host route to the test target.
 
 For routed or bridged LANs and mutual TLS, see [site-to-site VPNs](site-to-site.md).
+Before starting the relay, [issue an access code](access-codes.md) in its working
+directory. Set `NADA_TOKEN` to the eight words in the client's shell for both examples.
 
 Use `--connect-ip TUN=ADDRESS` for remote access. To assign one IPv4 and one IPv6
 address to the same client, join them with `+`, as in `tun0=192.0.2.11+2001:db8:18::11`.

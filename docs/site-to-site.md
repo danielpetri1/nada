@@ -20,9 +20,10 @@ These examples use mutual TLS. Give the relay a server certificate for
 `relay.example` and its private key. Give the branch a client certificate and
 its key. Each side needs the other side's issuing CA. Use a dedicated client
 CA for the authorized gateway. `--client-ca` applies to the whole listener and
-accepts any valid client certificate from that CA. Without it the relay does
-not authenticate clients. Port restrictions on TCP and UDP do not restrict
-IP packets or Ethernet frames.
+accepts any valid client certificate from that CA. These examples disable tokens
+with `--tokens ""` to require mutual TLS. With a token file enabled, either a
+valid token or a valid client certificate grants access. Port restrictions on
+TCP and UDP do not restrict IP packets or Ethernet frames.
 
 ## Routed LANs with CONNECT-IP
 
@@ -62,7 +63,7 @@ sudo sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.lan0.proxy_arp=1
 
 nada relay --listen 198.51.100.2:443 \
     --cert certs/relay-cert.pem --key certs/relay-key.pem \
-    --client-ca certs/branch-ca.pem --substrate reliable \
+    --client-ca certs/branch-ca.pem --tokens "" --substrate reliable \
     --connect-ip 'nada-ip0=203.0.113.100/24+192.0.2.200/24'
 ```
 
@@ -137,7 +138,7 @@ On the corporate gateway, run
 ```sh
 nada relay --listen 198.51.100.2:443 \
     --cert certs/relay-cert.pem --key certs/relay-key.pem \
-    --client-ca certs/branch-ca.pem --substrate reliable \
+    --client-ca certs/branch-ca.pem --tokens "" --substrate reliable \
     --connect-ethernet nada-tap0
 ```
 

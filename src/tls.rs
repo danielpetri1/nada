@@ -42,7 +42,12 @@ pub fn server_config(args: &RelayArgs) -> Result<ServerConfig, Error> {
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(trust_store(ca)?),
             Arc::new(provider),
-        )
+        );
+        let verifier = if args.token_file().is_some() {
+            verifier.allow_unauthenticated()
+        } else {
+            verifier
+        }
         .build()?;
         builder.with_client_cert_verifier(verifier)
     } else {
