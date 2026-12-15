@@ -8,6 +8,7 @@ autolib = false
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["non-fips"] }
+bip39 = { version = "3.0.0", default-features = false }
 bytes = "1"
 clap = { version = "4.4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }

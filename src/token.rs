@@ -6,22 +6,21 @@ use aws_lc_rs::{
     digest::{digest, SHA256},
     rand::fill,
 };
+use bip39::Language;
 use http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
 use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::LazyLock,
     time::Duration,
 };
 use tokio::sync::watch;
 
-static WORDS: LazyLock<Vec<&str>> =
-    LazyLock::new(|| include_str!("bip39-english.txt").lines().collect());
 type Verifiers = HashSet<[u8; 32]>;
 
 fn generate() -> Result<(String, String), Error> {
+    let word_list = Language::English.word_list();
     let mut random = [0; 11];
     fill(&mut random).map_err(|_| "could not generate a random access code")?;
     let mut bits = [0; 16];
@@ -29,7 +28,7 @@ fn generate() -> Result<(String, String), Error> {
     let bits = u128::from_be_bytes(bits);
     let words = (0..8)
         .rev()
-        .map(|i| WORDS[((bits >> (11 * i)) & 2047) as usize])
+        .map(|i| word_list[((bits >> (11 * i)) & 2047) as usize])
         .collect::<Vec<_>>();
     Ok((
         words.join(" "),
@@ -61,6 +60,7 @@ pub fn issue(path: Option<&Path>) -> Result<(), Error> {
 }
 
 pub fn authorization(phrase: &str) -> Result<HeaderValue, &'static str> {
+    let word_list = Language::English.word_list();
     let mut words = phrase.split_whitespace();
     let mut bits = 0u128;
     for _ in 0..8 {
@@ -68,7 +68,7 @@ pub fn authorization(phrase: &str) -> Result<HeaderValue, &'static str> {
             .next()
             .ok_or("expected eight words")?
             .to_ascii_lowercase();
-        let index = WORDS
+        let index = word_list
             .binary_search(&word.as_str())
             .map_err(|_| "unknown access code word")?;
         bits = (bits << 11) | index as u128;
@@ -158,8 +158,9 @@ mod tests {
 
     #[test]
     fn matches_macos_access_code_encoding() {
-        assert_eq!(WORDS.len(), 2048);
-        assert!(WORDS.windows(2).all(|pair| pair[0] < pair[1]));
+        let word_list = Language::English.word_list();
+        assert_eq!(word_list.len(), 2048);
+        assert!(word_list.windows(2).all(|pair| pair[0] < pair[1]));
         let value =
             authorization(" Abandon  ability able\nabout ABOVE absent absorb zoo ").unwrap();
         assert_eq!(value, "Bearer 00000401003008014037ff");
