@@ -30,9 +30,9 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Print a new eight-word access code and its SHA-256 verifier (stderr).
+    /// Print an eight-word access code to stdout and its Bearer authorization header to stderr.
     Token {
-        /// Append the verifier to the relay's token file, creating it if needed.
+        /// Append the token's SHA-256 hash to the relay's token file, creating it if needed.
         #[arg(long, value_name = "FILE")]
         tokens: Option<PathBuf>,
     },

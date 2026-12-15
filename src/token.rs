@@ -30,14 +30,11 @@ fn generate() -> Result<(String, String), Error> {
         .rev()
         .map(|i| word_list[((bits >> (11 * i)) & 2047) as usize])
         .collect::<Vec<_>>();
-    Ok((
-        words.join(" "),
-        hex::encode(digest(&SHA256, hex::encode(random).as_bytes())),
-    ))
+    Ok((words.join(" "), hex::encode(random)))
 }
 
 pub fn issue(path: Option<&Path>) -> Result<(), Error> {
-    let (phrase, verifier) = generate()?;
+    let (phrase, token) = generate()?;
     if let Some(path) = path {
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
@@ -52,9 +49,10 @@ pub fn issue(path: Option<&Path>) -> Result<(), Error> {
         } else {
             "\n"
         };
+        let verifier = hex::encode(digest(&SHA256, token.as_bytes()));
         file.write_all(format!("{separator}{verifier}\n").as_bytes())?;
     }
-    eprintln!("{verifier}");
+    eprintln!("Authorization: Bearer {token}");
     println!("{phrase}");
     Ok(())
 }
@@ -177,7 +175,8 @@ mod tests {
 
     #[test]
     fn only_a_single_registered_bearer_can_open_a_tunnel() {
-        let (code, hash) = generate().unwrap();
+        let (code, token) = generate().unwrap();
+        let hash = hex::encode(digest(&SHA256, token.as_bytes()));
         let (tx, rx) = watch::channel(parse(&format!("# user\n\n{hash}\n")).unwrap());
         let db = TokenDb(rx);
         let mut headers = HeaderMap::new();
