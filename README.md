@@ -29,9 +29,9 @@ Nada is compatible with Apple's [NERelay API](https://developer.apple.com/docume
 
 ### Post-quantum encryption
 
-The relay supports `X25519MLKEM768` and `SecP256r1MLKEM768` for hybrid post-quantum
-TLS 1.3 key agreement by default. Both combine ECDHE with
-[ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+By default, the relay enforces TLS 1.3 key agreement using either
+`X25519MLKEM768` or `SecP256r1MLKEM768`. Both are hybrid post-quantum groups
+that combine ECDHE with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
 
 ### Multipath resilience
 
