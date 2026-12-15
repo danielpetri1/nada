@@ -11,7 +11,9 @@ use crate::{
     dgrams::{DatagramDrops, DatagramRouter},
     h3_noq::{self, RequestControl},
     prios::Priority,
-    tls, Error,
+    tls,
+    token::TokenDb,
+    Error,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -52,6 +54,7 @@ const EXTRA_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct RelayState {
     args: RelayArgs,
+    tokens: Option<TokenDb>,
     h3_connections: AtomicU64,
     tcp_tunnels: AtomicU64,
     udp_tunnels: AtomicU64,
@@ -79,7 +82,12 @@ fn heartbeat_interval() -> time::Interval {
 
 pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     args.tunnels.validate_interfaces()?;
+    let tokens = match &args.tokens {
+        Some(path) => Some(TokenDb::open(path.clone()).await?),
+        None => None,
+    };
     if args.client_ca.is_none()
+        && tokens.is_none()
         && (args.tunnels.sites().next().is_some() || !args.tunnels.ethernet.is_empty())
     {
         tracing::warn!("LAN access without client authentication. Use --client-ca to restrict access to trusted gateways.");
@@ -87,6 +95,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     let endpoint = socket::endpoint(&args, tls::server_config(&args)?)?;
     tracing::info!(
         address = %endpoint.local_addr()?,
+        token_required = tokens.is_some(),
         substrate = %args.substrate,
         cc = %args.cc,
         multipath = args.multipath,
@@ -94,6 +103,7 @@ pub async fn serve(args: RelayArgs) -> Result<(), Error> {
     );
 
     let relay = Arc::new(RelayState {
+        tokens,
         args,
         h3_connections: AtomicU64::default(),
         tcp_tunnels: AtomicU64::default(),
@@ -288,6 +298,12 @@ async fn serve_request(
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
+    if let Some(tokens) = &relay.tokens {
+        if !tokens.authorizes(request.headers()) {
+            reply(&mut send, &mut receive, StatusCode::UNAUTHORIZED, None).await?;
+            return Ok(());
+        }
+    }
     let tunnels = &relay.args.tunnels;
     let destination = match request_target(&request, tunnels) {
         Ok(destination) => destination,
@@ -360,6 +376,11 @@ async fn reply(
 ) -> Result<(), StreamError> {
     let mut response = Response::new(());
     *response.status_mut() = status;
+    if status == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
     if let Some(value) = proxy_status {
         response
             .headers_mut()

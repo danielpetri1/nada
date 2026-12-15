@@ -24,5 +24,9 @@ export RELAY_CONNECT_TCP="53,80,443"
 # export RELAY_CLIENT_CA="certs/branch-ca.pem"
 # export RELAY_CONNECT_IP="nada-site0=203.0.113.100/24+192.0.2.200/24"
 
+# Optional access codes for every tunnel. Issue one with:
+# mkdir -p secrets && nada token --tokens secrets/tokens.txt
+# export RELAY_TOKENS="secrets/tokens.txt"
+
 # Optional Linux CONNECT-Ethernet TAP interfaces
 # export RELAY_CONNECT_ETHERNET="nada-tap0"

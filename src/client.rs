@@ -27,6 +27,16 @@ type SendRequest = client::SendRequest<h3_noq::OpenStreams, Bytes>;
 
 impl ClientArgs {
     fn request(&self) -> Result<Request<()>> {
+        let mut request = self.tunnel_request()?;
+        if let Some(token) = &self.token {
+            request
+                .headers_mut()
+                .insert(http::header::AUTHORIZATION, token.clone());
+        }
+        Ok(request)
+    }
+
+    fn tunnel_request(&self) -> Result<Request<()>> {
         if let Some(target) = self.connect_tcp {
             if target.port() == 0 {
                 return Err("target port must be nonzero".into());
@@ -453,6 +463,26 @@ mod tests {
             unreachable!()
         };
         Ok(*args)
+    }
+
+    #[test]
+    fn access_codes_cover_every_tunnel_and_stay_out_of_errors() {
+        let phrase = "abandon ability able about above absent absorb zoo";
+        for (flag, target) in [
+            ("--connect-tcp", "127.0.0.1:443"),
+            ("--connect-udp", "127.0.0.1:443"),
+            ("--connect-ip", "tun0=192.0.2.2"),
+            ("--connect-ethernet", "tap0"),
+        ] {
+            let args = parse(&[flag, target, "--token", phrase]).unwrap();
+            let request = args.request().unwrap();
+            let header = &request.headers()[http::header::AUTHORIZATION];
+            assert_eq!(header, "Bearer 00000401003008014037ff");
+            assert!(header.is_sensitive());
+        }
+        let invalid = "abandon ability able about above absent absorb typo123";
+        let err = parse(&["--connect-ethernet", "tap0", "--token", invalid]).unwrap_err();
+        assert!(!err.to_string().contains(invalid));
     }
 
     #[test]

@@ -7,11 +7,13 @@ license = "AGPL-3.0-only"
 autolib = false
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["non-fips"] }
 bytes = "1"
 clap = { version = "4.4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 h3 = "0.0.9"
 h3-datagram = "0.0.3"
+hex = "0.4"
 http = "1"
 noq = { version = "1.6.0", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "qlog"] }
 octets = "0.3.0"
@@ -19,7 +21,7 @@ percent-encoding = "2.3"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 sfv = "0.16.0"
 socket2 = "0.6"
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi"] }
 

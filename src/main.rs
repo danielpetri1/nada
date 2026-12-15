@@ -9,6 +9,7 @@ mod prios;
 mod relay;
 mod tcp;
 mod tls;
+mod token;
 
 use args::{Cli, Command};
 use clap::Parser;
@@ -20,6 +21,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 async fn main() -> Result<(), Error> {
     let command = Cli::parse().command;
     let level = match &command {
+        Command::Token { .. } => "off",
         Command::Relay(args) => &args.log_level,
         Command::Client(args) => &args.log_level,
     };
@@ -32,6 +34,7 @@ async fn main() -> Result<(), Error> {
         .with_writer(io::stderr)
         .init();
     match command {
+        Command::Token { tokens } => token::issue(tokens.as_deref()),
         Command::Relay(args) => relay::serve(*args).await,
         Command::Client(args) => client::run(*args).await,
     }

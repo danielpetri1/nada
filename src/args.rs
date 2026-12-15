@@ -29,6 +29,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Print a new eight-word access code and its SHA-256 verifier (stderr).
+    Token {
+        /// Append the verifier to the relay's token file, creating it if needed.
+        #[arg(long, value_name = "FILE")]
+        tokens: Option<PathBuf>,
+    },
     /// Run the HTTP/3 MASQUE relay.
     Relay(Box<RelayArgs>),
     /// Connect a local TCP or UDP socket, TUN or TAP to a MASQUE relay.
@@ -61,6 +67,10 @@ pub struct RelayArgs {
     /// Require clients to present certificates signed by this CA.
     #[arg(long, env = "RELAY_CLIENT_CA")]
     pub client_ca: Option<PathBuf>,
+
+    /// Require a bearer token on every tunnel. One SHA-256 verifier per line.
+    #[arg(long, env = "RELAY_TOKENS", value_name = "FILE")]
+    pub tokens: Option<PathBuf>,
 
     /// Path to the private TLS key.
     #[arg(long, env = "RELAY_KEY")]
@@ -147,6 +157,9 @@ pub struct ClientArgs {
     /// PEM trust anchors for the relay certificate.
     #[arg(long)]
     pub relay_ca: PathBuf,
+    /// Eight-word access code from 'nada token'. Quote the entire phrase.
+    #[arg(long, env = "NADA_TOKEN", hide_env_values = true, value_name = "WORDS", value_parser = AccessCodeParser)]
+    pub token: Option<http::HeaderValue>,
     /// PEM certificate chain for mutual TLS.
     #[arg(long, requires = "client_key")]
     pub client_cert: Option<PathBuf>,
@@ -280,6 +293,28 @@ impl FromStr for Interface {
             name,
             peers,
             site: None,
+        })
+    }
+}
+
+// Clap's default validation errors include the offending value, even for env vars.
+#[derive(Clone)]
+struct AccessCodeParser;
+
+impl TypedValueParser for AccessCodeParser {
+    type Value = http::HeaderValue;
+
+    fn parse_ref(
+        &self,
+        _: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        crate::token::authorization(value.to_str().unwrap_or_default()).map_err(|reason| {
+            clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                format!("invalid access code: {reason}\n"),
+            )
         })
     }
 }
