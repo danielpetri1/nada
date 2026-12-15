@@ -30,7 +30,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Print an eight-word access code to stdout and its Bearer authorization header to stderr.
+    /// Print the eight-word code to stdout and the token's SHA-256 hash and Bearer header to stderr.
     Token {
         /// Append the token's SHA-256 hash to the relay's token file, creating it if needed.
         #[arg(long, value_name = "FILE")]

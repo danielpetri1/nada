@@ -15,9 +15,9 @@ Then start the relay. It reads `secrets/tokens.txt` by default. Use `--tokens`
 or `RELAY_TOKENS` to choose another file. Missing or malformed files prevent startup.
 
 `nada token` prints the eight words to stdout for `nada client --token` or
-`NADA_TOKEN`. It prints the matching `Authorization: Bearer <token>` header to
-stderr for clients that send CONNECT requests directly to the relay.
-Both grant the same access. The relay file stores only the token's SHA-256 hash.
+`NADA_TOKEN`. On stderr it prints the token's SHA-256 hash, followed by
+`Authorization: Bearer <token>`. The words and the Bearer token grant the same
+access. Only the hash goes into the relay's token file.
 
 Set `RELAY_TOKENS=""` or pass `--tokens ""` to disable token authentication.
 With `RELAY_CLIENT_CA` or `--client-ca` set, either a valid client certificate

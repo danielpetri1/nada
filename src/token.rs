@@ -35,6 +35,7 @@ fn generate() -> Result<(String, String), Error> {
 
 pub fn issue(path: Option<&Path>) -> Result<(), Error> {
     let (phrase, token) = generate()?;
+    let verifier = hex::encode(digest(&SHA256, token.as_bytes()));
     if let Some(path) = path {
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
@@ -49,9 +50,9 @@ pub fn issue(path: Option<&Path>) -> Result<(), Error> {
         } else {
             "\n"
         };
-        let verifier = hex::encode(digest(&SHA256, token.as_bytes()));
         file.write_all(format!("{separator}{verifier}\n").as_bytes())?;
     }
+    eprintln!("{verifier}");
     eprintln!("Authorization: Bearer {token}");
     println!("{phrase}");
     Ok(())
