@@ -1,3 +1,4 @@
+use crate::destination::{tcp_target, usable_address, Destination};
 use clap::{
     builder::{ArgPredicate, TypedValueParser},
     Parser, Subcommand, ValueEnum,
@@ -146,17 +147,17 @@ pub struct RelayTunnels {
     .args(["connect_udp", "connect_tcp", "connect_ip", "connect_ethernet"])))]
 pub struct ClientArgs {
     /// Local QUIC socket. Use a wildcard address for multiple source IPs.
-    #[arg(long)]
+    #[arg(long, default_value = "[::]:0")]
     pub bind: SocketAddr,
-    /// QUIC address of the relay.
+    /// Relay hostname or IP address. Defaults to port 443. Use [IPv6]:PORT for a custom port.
+    #[arg(long, value_name = "HOST[:PORT]", value_parser = relay_address)]
+    pub relay: Destination,
+    /// Override the TLS server name and HTTP authority inferred from --relay.
     #[arg(long)]
-    pub relay: SocketAddr,
-    /// TLS server name and HTTP authority.
+    pub relay_name: Option<String>,
+    /// Use these PEM trust anchors instead of the system trust store.
     #[arg(long)]
-    pub relay_name: String,
-    /// PEM trust anchors for the relay certificate.
-    #[arg(long)]
-    pub relay_ca: PathBuf,
+    pub relay_ca: Option<PathBuf>,
     /// Eight-word access code from 'nada token'. Quote the entire phrase.
     #[arg(long, env = "NADA_TOKEN", hide_env_values = true, value_name = "WORDS", value_parser = AccessCodeParser)]
     pub token: Option<http::HeaderValue>,
@@ -224,6 +225,18 @@ pub struct ClientArgs {
     /// Append TLS secrets to tls-client.key in the working directory.
     #[arg(long)]
     pub log_keys: bool,
+}
+
+fn relay_address(value: &str) -> Result<Destination, &'static str> {
+    let address = if let Ok(ip) = value.parse::<IpAddr>() {
+        let address = SocketAddr::new(ip, 443);
+        usable_address(&address).then_some(Destination::Address(address))
+    } else if !value.contains(':') || value.ends_with(']') {
+        tcp_target(&format!("{value}:443"))
+    } else {
+        tcp_target(value)
+    };
+    address.ok_or("expected a relay hostname or IP address with an optional port")
 }
 
 /// A preconfigured TUN with the peer addresses of its IP tunnel, or a TAP without any.

@@ -4,20 +4,28 @@ mod udp;
 use crate::{
     args::{ClientArgs, Substrate},
     capsules::{append_datagram_capsule, Capsule},
+    destination::{usable_address, Destination},
     dgrams::{DatagramDrops, DatagramHeader, DatagramRouter},
     h3_noq,
     packet::{ip::Control, Link, Role, ETHERNET_PATH, MAX_PACKET, SITE_PATH},
     tls, Error,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use h3::{client, ext::Protocol, ConnectionState};
 use http::{Method, Request, Uri};
-use std::{borrow::Cow, collections::HashSet, future::poll_fn, task::Poll, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    future::poll_fn,
+    net::{Ipv6Addr, SocketAddr},
+    task::Poll,
+    time::Duration,
+};
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    net::{lookup_host, TcpListener, UdpSocket},
     sync::mpsc,
-    time::{timeout, timeout_at, Instant},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -26,6 +34,15 @@ type RequestSend = client::RequestStream<h3_noq::SendStream<Bytes>, Bytes>;
 type SendRequest = client::SendRequest<h3_noq::OpenStreams, Bytes>;
 
 impl ClientArgs {
+    fn relay_name(&self) -> Cow<'_, str> {
+        match (&self.relay_name, &self.relay) {
+            (Some(name), _) | (None, Destination::Hostname { host: name, .. }) => {
+                Cow::Borrowed(name)
+            }
+            (None, Destination::Address(addr)) => Cow::Owned(addr.ip().to_string()),
+        }
+    }
+
     fn request(&self) -> Result<Request<()>> {
         let mut request = self.tunnel_request()?;
         if let Some(token) = &self.token {
@@ -69,9 +86,16 @@ impl ClientArgs {
                 "/.well-known/masque/ip/%2A/%2A/".to_owned(),
             )
         };
+        let name = self.relay_name();
+        let port = self.relay.port();
+        let authority = if name.parse::<Ipv6Addr>().is_ok() {
+            format!("[{name}]:{port}")
+        } else {
+            format!("{name}:{port}")
+        };
         let uri = Uri::builder()
             .scheme("https")
-            .authority(format!("{}:{}", self.relay_name, self.relay.port()))
+            .authority(authority)
             .path_and_query(path)
             .build()?;
         Ok(Request::builder()
@@ -83,18 +107,18 @@ impl ClientArgs {
             .body(())?)
     }
 
-    fn extra_paths(&self) -> Result<Vec<noq::FourTuple>> {
+    fn extra_paths(&self, relay: SocketAddr) -> Result<Vec<noq::FourTuple>> {
         if !self.extra_source.is_empty() && !self.bind.ip().is_unspecified() {
             return Err("--extra-source requires a wildcard --bind address".into());
         }
         let count = self.extra_source.len().max(self.extra_relay.len());
         let mut paths = Vec::with_capacity(count);
         for i in 0..count {
-            let remote = self.extra_relay.get(i).copied().unwrap_or(self.relay);
+            let remote = self.extra_relay.get(i).copied().unwrap_or(relay);
             let source = self.extra_source.get(i).copied();
             let path = noq::FourTuple::new(remote, source);
             if source.is_some_and(|ip| ip.is_unspecified() || ip.is_ipv4() != remote.is_ipv4())
-                || (source.is_none() && remote == self.relay)
+                || (source.is_none() && remote == relay)
                 || paths.contains(&path)
             {
                 return Err(format!("invalid or duplicate extra path {path}").into());
@@ -102,6 +126,47 @@ impl ClientArgs {
             paths.push(path);
         }
         Ok(paths)
+    }
+
+    async fn connect_relay(
+        &self,
+        endpoint: &noq::Endpoint,
+        config: noq::ClientConfig,
+    ) -> Result<(noq::Connection, Vec<noq::FourTuple>)> {
+        let addresses = match &self.relay {
+            Destination::Address(addr) => vec![*addr],
+            Destination::Hostname { host, port } => lookup_host((host.as_str(), *port))
+                .await?
+                .filter(usable_address)
+                .filter(|addr| {
+                    self.bind.ip().is_unspecified() && self.bind.is_ipv6()
+                        || self.bind.is_ipv4() == addr.is_ipv4()
+                })
+                .collect(),
+        };
+        let name = self.relay_name();
+        let connect = async |addr| {
+            let paths = self.extra_paths(addr)?;
+            let conn = endpoint.connect_with(config.clone(), addr, &name)?.await?;
+            Ok::<_, Error>((conn, paths))
+        };
+        let mut attempts = FuturesUnordered::new();
+        let mut addresses = addresses.into_iter();
+        let mut last_error: Error = "no usable relay address for --bind".into();
+        while !attempts.is_empty() || addresses.len() > 0 {
+            if let Some(addr) = addresses.next() {
+                attempts.push(connect(addr));
+            }
+            // Stagger handshakes so a slow address doesn't block other DNS answers.
+            tokio::select! {
+                Some(result) = attempts.next() => match result {
+                    Ok(connected) => return Ok(connected),
+                    Err(error) => last_error = error,
+                },
+                _ = sleep(Duration::from_millis(250)), if addresses.len() > 0 => {}
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -186,16 +251,12 @@ impl<'a> Local<'a> {
 pub async fn run(args: ClientArgs) -> Result<()> {
     let request = args.request()?;
     let local = Local::open(&args).await?;
-    let paths = args.extra_paths()?;
-    let config = tls::client_config(&args, (1 + paths.len()).try_into()?)?;
+    let extra_paths = args.extra_source.len().max(args.extra_relay.len());
+    let config = tls::client_config(&args, (1 + extra_paths).try_into()?)?;
     let endpoint = noq::Endpoint::client(args.bind)?;
     let start = Instant::now();
     let deadline = start + args.timeout_secs;
-    let conn = timeout_at(
-        deadline,
-        endpoint.connect_with(config, args.relay, &args.relay_name)?,
-    )
-    .await??;
+    let (conn, paths) = timeout_at(deadline, args.connect_relay(&endpoint, config)).await??;
     let outer_connect_us = start.elapsed().as_micros();
     timeout_at(deadline, open_backups(&conn, paths)).await??;
     let offer_datagrams = match (&local, args.substrate) {
@@ -442,27 +503,87 @@ mod tests {
     use clap::Parser;
 
     fn parse(extra: &[&str]) -> std::result::Result<ClientArgs, clap::Error> {
+        parse_relay("relay.example", extra)
+    }
+
+    fn parse_relay(relay: &str, extra: &[&str]) -> std::result::Result<ClientArgs, clap::Error> {
         let command = Cli::try_parse_from(
-            [
-                "nada",
-                "client",
-                "--bind",
-                "[::]:0",
-                "--relay",
-                "[::1]:443",
-                "--relay-name",
-                "relay.example",
-                "--relay-ca",
-                "relay.pem",
-            ]
-            .into_iter()
-            .chain(extra.iter().copied()),
+            ["nada", "client", "--relay", relay]
+                .into_iter()
+                .chain(extra.iter().copied()),
         )?
         .command;
         let Command::Client(args) = command else {
             unreachable!()
         };
         Ok(*args)
+    }
+
+    #[test]
+    fn relay_defaults_keep_tls_name_and_http_authority_independent_of_dns_resolution() {
+        for (relay, name, authority) in [
+            ("relay.example", "relay.example", "relay.example:443"),
+            ("relay.example:8443", "relay.example", "relay.example:8443"),
+            ("192.0.2.1", "192.0.2.1", "192.0.2.1:443"),
+            ("192.0.2.1:8443", "192.0.2.1", "192.0.2.1:8443"),
+            ("::1", "::1", "[::1]:443"),
+            ("[::1]", "::1", "[::1]:443"),
+            ("[::1]:8443", "::1", "[::1]:8443"),
+        ] {
+            let args = parse_relay(relay, &["--connect-udp", "1.1.1.1:53"]).unwrap();
+            assert_eq!(args.bind, "[::]:0".parse().unwrap());
+            assert!(args.relay_ca.is_none());
+            assert_eq!(args.relay_name(), name);
+            let request = args.request().unwrap();
+            assert_eq!(request.uri().authority().unwrap().as_str(), authority);
+            assert_eq!(request.uri().path(), "/.well-known/masque/udp/1.1.1.1/53/");
+        }
+    }
+
+    #[test]
+    fn explicit_client_settings_override_defaults() {
+        let args = parse_relay(
+            "[::1]:8443",
+            &[
+                "--bind",
+                "[::1]:0",
+                "--relay-name",
+                "relay.example",
+                "--relay-ca",
+                "relay.pem",
+                "--connect-udp",
+                "1.1.1.1:53",
+            ],
+        )
+        .unwrap();
+        assert_eq!(args.bind, "[::1]:0".parse().unwrap());
+        assert_eq!(
+            args.relay_ca.as_deref(),
+            Some(std::path::Path::new("relay.pem"))
+        );
+        assert_eq!(args.relay_name(), "relay.example");
+        assert_eq!(
+            args.request().unwrap().uri().authority().unwrap().as_str(),
+            "relay.example:8443"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_relay_addresses() {
+        for relay in [
+            "",
+            "https://relay.example",
+            "relay.example:",
+            "host:0",
+            "[::1]:65536",
+            "bad..name",
+            "::",
+        ] {
+            assert!(
+                parse_relay(relay, &["--connect-udp", "1.1.1.1:53"]).is_err(),
+                "{relay}"
+            );
+        }
     }
 
     #[test]
@@ -600,10 +721,11 @@ mod tests {
             "2001:db8::2",
         ])
         .unwrap();
-        assert_eq!(args.extra_paths().unwrap().len(), 1);
+        let relay = "[::1]:443".parse().unwrap();
+        assert_eq!(args.extra_paths(relay).unwrap().len(), 1);
         args.extra_source.push(args.extra_source[0]);
-        assert!(args.extra_paths().is_err());
+        assert!(args.extra_paths(relay).is_err());
         args.extra_source = vec!["192.0.2.2".parse().unwrap()];
-        assert!(args.extra_paths().is_err());
+        assert!(args.extra_paths(relay).is_err());
     }
 }

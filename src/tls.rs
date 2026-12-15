@@ -8,6 +8,7 @@ use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     KeyLog,
 };
+use rustls_platform_verifier::BuilderVerifierExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
@@ -120,8 +121,11 @@ fn transport_config(cc: CongestionController, max_paths: u32) -> Result<Transpor
 pub fn client_config(args: &ClientArgs, max_paths: u32) -> Result<noq::ClientConfig, Error> {
     let provider = crypto_provider(&args.tunnel_tls_group)?;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(trust_store(&args.relay_ca)?);
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let builder = match &args.relay_ca {
+        Some(ca) => builder.with_root_certificates(trust_store(ca)?),
+        None => builder.with_platform_verifier()?,
+    };
     let mut tls = match (&args.client_cert, &args.client_key) {
         (Some(cert), Some(key)) => builder.with_client_auth_cert(
             CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?,

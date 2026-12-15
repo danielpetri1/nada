@@ -1,7 +1,7 @@
 use percent_encoding::percent_decode;
 use std::net::SocketAddr;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Address(SocketAddr),
     Hostname { host: String, port: u16 },
