@@ -310,14 +310,16 @@ async fn serve_request(
     let priority = Priority::from_headers(request.headers());
     let stopped = control.set_priority(priority);
     let (mut send, mut receive) = stream.split();
-    if !relay.authorizes(request.headers(), connection.peer_identity().is_some()) {
-        reply(&mut send, &mut receive, StatusCode::UNAUTHORIZED, None).await?;
-        return Ok(());
-    }
     let tunnels = &relay.args.tunnels;
-    let destination = match request_target(&request, tunnels) {
+    let target = if relay.authorizes(request.headers(), connection.peer_identity().is_some()) {
+        request_target(&request, tunnels)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    };
+    let destination = match target {
         Ok(destination) => destination,
         Err(status) => {
+            tracing::info!(id, %stream_id, peer = %session.peer, status = status.as_u16(), "Request refused");
             reply(&mut send, &mut receive, status, None).await?;
             return Ok(());
         }
