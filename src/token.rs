@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_macos_access_code_encoding() {
+    fn encodes_eight_word_indices_as_a_fixed_width_bearer_token() {
         let word_list = Language::English.word_list();
         assert_eq!(word_list.len(), 2048);
         assert!(word_list.windows(2).all(|pair| pair[0] < pair[1]));

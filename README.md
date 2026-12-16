@@ -27,52 +27,55 @@ Please cite [CITATION.cff](CITATION.cff) if you use Nada in your research.
 
 Nada is compatible with Apple's [NERelay API](https://developer.apple.com/documentation/networkextension/nerelaymanager).
 
-- **Post-quantum encryption:** TLS 1.3 with hybrid `X25519MLKEM768` or `SecP256r1MLKEM768` key agreement.
-- **Multipath resilience:** redundant QUIC paths keep traffic flowing if the primary path fails.
-- **Reliable transmission:** datagram tunnels use QUIC DATAGRAM frames when available. `--substrate reliable` uses capsules with QUIC loss recovery. TCP always uses HTTP/3 DATA frames.
-- **Tunnel prioritization:** the request's HTTP `Priority` field controls response stream scheduling.
+### Post-quantum encryption
+
+By default, the relay enforces TLS 1.3 key agreement using either
+`X25519MLKEM768` or `SecP256r1MLKEM768`. Both are hybrid post-quantum groups
+that combine ECDHE with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final).
+
+### Multipath resilience
+
+MPQUIC clients can establish redundant paths to the Nada relay.
+Should the primary path fail, MASQUE Nada continues forwarding traffic over the extra paths.
+
+### Reliable and unreliable transmission
+
+The relay sends datagrams in QUIC DATAGRAM frames when negotiated and falls
+back to DATAGRAM capsules if needed. Use `--substrate reliable` to force
+capsules and enable QUIC loss recovery.
+
+CONNECT (TCP) always carries traffic in HTTP/3 DATA frames, regardless of the `--substrate` setting.
+
+### Tunnel prioritization
+
+The relay applies urgency and incrementality values from the request's HTTP `Priority` field.
+Response streams are multiplexed by default.
+
+QUIC DATAGRAM frames are not affected by the prioritization mechanism.
 
 ## Deploy and run
 
-Install Nada and copy the environment template:
+Install Nada and copy the environment template.
 
 ```sh
 bash build.sh
 cp env-examples.sh env.sh
 ```
 
-Set `RELAY_CERT`, `RELAY_KEY`, and `RELAY_ADDRESS` in `env.sh`. The template
-listens on `[::1]:443` and enables UDP and TCP on destination ports `53,80,443`.
-Use `all` to allow every nonzero destination port, or unset a protocol's variable
-to disable it. Enable at least one tunnel.
+In `env.sh`, set `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate
+chain and private key. The relay listens on `[::1]:443` by default.
+Set `RELAY_ADDRESS` to listen on a different address.
 
-Generate an access code, load the settings, and start the relay:
+Configure [authentication](docs/access-codes.md) before starting the relay.
 
 ```bash
-mkdir -p secrets
-nada token --tokens secrets/tokens.txt
 source ./env.sh
 nada relay
 ```
 
-The relay reads `secrets/tokens.txt` by default. An explicitly empty
-`RELAY_TOKENS` disables token authentication. With `RELAY_CLIENT_CA` set,
-a valid client certificate also grants access. See [access codes](docs/access-codes.md).
+See [UDP and TCP tunnels](docs/udp-tcp.md), [remote access](docs/linux-tunnels.md),
+and [site-to-site VPNs](docs/site-to-site.md) for configuration examples.
 
-Connect a local UDP socket to a destination through the relay:
-
-```sh
-nada client --relay relay.example \
-    --token 'your eight-word access code' --connect-udp '[2001:db8::53]:53'
-```
-
-The client listens on `[::1]:18018`. Use `--connect-tcp` for TCP, or
-`--udp-listen` and `--tcp-listen` to change the local address.
-
-For IP and Ethernet tunnels on Linux, see [remote access](docs/linux-tunnels.md)
-and [site-to-site VPNs](docs/site-to-site.md). Use `nada relay --help` and
-`nada client --help` for all options.
-
-### Experimental features
+## Experimental features
 
 Cooperative MASQUE extensions are available [here](https://github.com/danielpetri1/quiche/tree/nada).
