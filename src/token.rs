@@ -10,7 +10,7 @@ use bip39::Language;
 use http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
 use std::{
     collections::HashSet,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -33,10 +33,13 @@ fn generate() -> Result<(String, String), Error> {
     Ok((words.join(" "), hex::encode(random)))
 }
 
-pub fn issue(path: Option<&Path>) -> Result<(), Error> {
+pub fn issue(path: &Path) -> Result<(), Error> {
     let (phrase, token) = generate()?;
     let verifier = hex::encode(digest(&SHA256, token.as_bytes()));
-    if let Some(path) = path {
+    if !path.as_os_str().is_empty() {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
         #[cfg(unix)]

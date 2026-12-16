@@ -1,29 +1,22 @@
 # Relay access codes
 
-Access codes prevent the relay from establishing unauthorized tunnels.
+Run `nada token` in the relay's working directory to generate an eight-word
+access code. Nada prints the code and appends its hash to `secrets/tokens.txt`,
+creating the directory and file if needed.
 
-From Nada's working directory, run:
+On the client, set `NADA_TOKEN` to the eight words or pass them in quotes to
+`nada client --token`.
 
-```sh
-mkdir -p secrets
+To identify the recipient, add a comment starting with `#` on the line above
+the hash. To revoke access, delete the hash. The relay rereads the file every
+two seconds and checks each new CONNECT request. Existing tunnels stay open.
 
-# Generate an access code (consisting of 8 words) and store its hash
-nada token --tokens secrets/tokens.txt
-```
+## Relay configuration
 
-Then start the relay.
+Use `RELAY_TOKENS` or `--tokens` to specify another file. Given an empty
+path, `nada token` prints the code without saving its hash and `nada relay`
+disables access codes.
 
-Nada reads `secrets/tokens.txt` by default. Use `RELAY_TOKENS` to choose another file.
-
-`nada client --token` or `NADA_TOKEN` sets the client's access code.
-
-Token authentication can be disabled by setting `RELAY_TOKENS` or `--tokens` to an empty string.
-A client certificate, set with with `RELAY_CLIENT_CA` or `--client-ca`,
-is required in that case.
-
-With neither method configured, clients can connect without authentication.
-
-The relay checks every CONNECT request. Without a valid client certificate,
-a missing or incorrect code returns HTTP 401 when token authentication is enabled.
-To revoke a code, delete its hash line. The relay rereads the file every two seconds.
-Already-open tunnels continue until closed.
+With `RELAY_CLIENT_CA` or `--client-ca` set, clients can also authenticate
+with a certificate issued by that CA. To require a certificate, configure
+the CA and set `RELAY_TOKENS=""`. Without either method, anyone can use the relay.

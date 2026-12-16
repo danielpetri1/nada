@@ -27,7 +27,7 @@ export RELAY_CONNECT_TCP="53,80,443"
 # export RELAY_CONNECT_IP="nada-site0=203.0.113.100/24+192.0.2.200/24"
 
 # Issue an access code before starting the relay:
-# mkdir -p secrets && nada token --tokens secrets/tokens.txt
+# nada token
 # An explicitly empty RELAY_TOKENS disables token authentication.
 
 # Optional Linux CONNECT-Ethernet TAP interfaces

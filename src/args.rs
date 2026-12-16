@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const DEFAULT_RELAY_ADDRESS: &str = "[::1]:443";
 const DEFAULT_LOCAL_PROXY_ADDRESS: &str = "[::1]:18018";
+const DEFAULT_TOKENS_FILE: &str = "secrets/tokens.txt";
 
 /// Nada's command-line entry point.
 #[derive(Parser, Debug)]
@@ -32,9 +33,9 @@ pub struct Cli {
 pub enum Command {
     /// Print the eight-word code to stdout and the token's SHA-256 hash and Bearer header to stderr.
     Token {
-        /// Append the token's SHA-256 hash to the relay's token file, creating it if needed.
-        #[arg(long, value_name = "FILE")]
-        tokens: Option<PathBuf>,
+        /// Append the token's SHA-256 hash to the relay's token file. An empty path skips saving.
+        #[arg(long, env = "RELAY_TOKENS", value_name = "FILE", default_value = DEFAULT_TOKENS_FILE, value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
+        tokens: PathBuf,
     },
     /// Run the HTTP/3 MASQUE relay.
     Relay(Box<RelayArgs>),
@@ -70,7 +71,7 @@ pub struct RelayArgs {
     pub client_ca: Option<PathBuf>,
 
     /// Token file with one SHA-256 verifier per line. An empty path disables token authentication.
-    #[arg(long, env = "RELAY_TOKENS", value_name = "FILE", default_value = "secrets/tokens.txt", value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
+    #[arg(long, env = "RELAY_TOKENS", value_name = "FILE", default_value = DEFAULT_TOKENS_FILE, value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
     pub tokens: PathBuf,
 
     /// Path to the private TLS key.

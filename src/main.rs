@@ -34,7 +34,7 @@ async fn main() -> Result<(), Error> {
         .with_writer(io::stderr)
         .init();
     match command {
-        Command::Token { tokens } => token::issue(tokens.as_deref()),
+        Command::Token { tokens } => token::issue(&tokens),
         Command::Relay(args) => relay::serve(*args).await,
         Command::Client(args) => client::run(*args).await,
     }

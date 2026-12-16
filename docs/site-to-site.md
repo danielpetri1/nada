@@ -1,57 +1,45 @@
 # Site-to-site VPNs on Linux
 
-Run `nada client` at the branch and `nada relay` at the corporate site. Choose
-CONNECT-IP for separate routed networks or CONNECT-Ethernet for a shared
-broadcast domain. Both examples use the same outer network.
+In the following examples, we connect a branch office to the corporate
+network. With CONNECT-IP, the two LANs retain their respective subnets.
+With CONNECT-Ethernet, they share a broadcast domain.
 
 ```text
 branch host ── lan0 [branch gateway] ─── QUIC ─── [corporate gateway] lan0 ── corporate host
                          198.51.100.1               198.51.100.2
 ```
 
-Use existing connectivity between the gateways. Keep the route to the relay
-on the outer interface. The examples assume a dedicated, trusted `lan0` on
-each gateway. Replace interface names and documentation addresses as needed.
-Nada attaches to persistent single-queue devices. Linux handles the routes,
-bridges and forwarding. Create each link once, then start the relay before
-the client. Stop either process with Ctrl+C.
+Start the relay at the corporate site before starting the client at the
+branch. Each gateway uses `lan0` for its LAN and a separate interface for
+the QUIC connection. Nada's TCP and UDP port restrictions do not apply
+to traffic carried by either tunnel.
 
-These examples use mutual TLS. Give the relay a server certificate for
-`relay.example` and its private key. Give the branch a client certificate and
-its key. Each side needs the other side's issuing CA. Use a dedicated client
-CA for the authorized gateway. `--client-ca` applies to the whole listener and
-accepts any valid client certificate from that CA. These examples disable tokens
-with `--tokens ""` to require mutual TLS. With a token file enabled, either a
-valid token or a valid client certificate grants access. Port restrictions on
-TCP and UDP do not restrict IP packets or Ethernet frames.
+Both examples use mutual TLS. The branch verifies the certificate for
+`relay.example` against `relay-ca.pem`. The relay accepts any valid client
+certificate signed by the CA in `branch-ca.pem`. Use a dedicated CA for
+the branch and disable [access codes](access-codes.md) with `--tokens ""`.
 
 ## Routed LANs with CONNECT-IP
 
-[RFC 9484 §8.2, Figure 18](https://www.rfc-editor.org/rfc/rfc9484.html#section-8.2)
-uses `/corp` for an unscoped CONNECT-IP request. After the successful response,
-both sides send `ADDRESS_ASSIGN` with request ID zero and `ROUTE_ADVERTISEMENT`
-for the complete local subnet, with IP protocol zero. Neither side requests
-an address first.
+As in [RFC 9484, Section 8.2](https://www.rfc-editor.org/rfc/rfc9484.html#section-8.2),
+each gateway advertises its LAN and assigns an address from that LAN to
+the other gateway. Reserve `192.0.2.200` and `203.0.113.100` for this purpose.
 
-| Gateway | Attached LAN | Address offered to the other gateway | Address on its own TUN |
+| Gateway | LAN interface | Address assigned to the other gateway | Local TUN |
 | --- | --- | --- | --- |
-| Branch | `192.0.2.0/24` | `192.0.2.200` | `203.0.113.100/32` |
-| Corporate | `203.0.113.0/24` | `203.0.113.100` | `192.0.2.200/32` |
+| Branch | `192.0.2.1/24` | `192.0.2.200` | `203.0.113.100/32` |
+| Corporate | `203.0.113.1/24` | `203.0.113.100` | `192.0.2.200/32` |
 
-Reserve both offered addresses on their LANs. In
-`--connect-ip TUN=LOCAL_CIDR+REMOTE_CIDR`, the first address is the
-one you offer and the second is the one you expect. Each prefix length
-describes the LAN advertised with that address. Reverse the pair on the
-other gateway. The current profile supports one pair of disjoint IPv4 or
-IPv6 LANs per listener. To serve remote-access clients on the same relay,
-repeat `--connect-ip` with a separate TUN or use a comma-separated list in
-`RELAY_CONNECT_IP`. The two gateways must agree on both assignments and
-ranges. An unexpected or withdrawn assignment or route ends the tunnel.
-No received route changes the kernel routing table.
+In `--connect-ip TUN=LOCAL_CIDR+REMOTE_CIDR`, each gateway lists the address
+it offers first, followed by the one it expects to receive. The prefix
+lengths describe the respective LANs.
+
+Nada supports one pair of disjoint IPv4 or IPv6 subnets per listener.
+If either gateway changes or withdraws an address or route, the tunnel
+closes. Configure the routes in Linux as shown below. Permit forwarding
+between `lan0` and `nada-ip0` in each gateway's firewall.
 
 ### Corporate gateway
-
-Assume `lan0` already has `203.0.113.1/24`.
 
 ```sh
 sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
@@ -69,8 +57,6 @@ nada relay --listen 198.51.100.2:443 \
 
 ### Branch gateway
 
-Assume `lan0` already has `192.0.2.1/24`.
-
 ```sh
 sudo ip tuntap add dev nada-ip0 mode tun user "$(id -un)"
 sudo ip link set dev nada-ip0 mtu 1280 up
@@ -86,10 +72,10 @@ nada client --bind 198.51.100.1:0 --relay 198.51.100.2:443 \
     --connect-ip 'nada-ip0=192.0.2.200/24+203.0.113.100/24'
 ```
 
-### Check the routes in both directions
+### Connectivity
 
-Use the local gateway as the default router on each host or add these routes.
-Permit forwarding between `lan0` and the TUN in the gateways' firewall policy.
+Unless the hosts already use their respective gateways as default routers,
+add a route to the remote LAN.
 
 ```sh
 # On the branch host 192.0.2.11
@@ -100,30 +86,28 @@ ping -c 3 203.0.113.11
 sudo ip route replace 192.0.2.0/24 via 203.0.113.1 mtu 1280
 ping -c 3 192.0.2.11
 
-# On the corporate gateway, use its assigned branch address for maintenance
+# On the corporate gateway
 ping -c 3 -I 192.0.2.200 192.0.2.11
 ```
 
-The host routes and proxy ARP on the gateways let a LAN host reach the
-opposite gateway's assigned address even though that address appears local.
-Ordinary host-to-host traffic retains the original addresses. Linux handles
-TTL and hop-limit processing as it forwards packets. For IPv6, use `/128`
-assignments, `ip -6` routes, IPv6 forwarding and proxy NDP for each offered
-address on its local LAN.
+In the last example, `192.0.2.200` belongs to the branch subnet. The branch
+host thus issues an ARP request for the corporate gateway's tunnel address.
+With proxy ARP enabled, the branch gateway answers on its behalf and
+forwards the ping reply through the tunnel.
+
+For IPv6, use `/128` on the TUNs, `ip -6` for the routes and enable IPv6
+forwarding. Configure proxy NDP on each LAN for the address assigned to
+the other gateway.
 
 ## Bridged LANs with CONNECT-Ethernet
 
-The [CONNECT-Ethernet draft §8.2](https://datatracker.ietf.org/doc/html/draft-ietf-masque-connect-ethernet#section-8.2)
-uses the same HTTP exchange as remote access. Each gateway bridges its
-TAP to its LAN. The tunnel carries Ethernet frames with context ID zero,
-including ARP, IPv6 neighbor discovery and VLAN tags. There are no IP
-assignment or route capsules.
+[Bridging each TAP to its local LAN](https://datatracker.ietf.org/doc/html/draft-ietf-masque-connect-ethernet#section-8.2)
+allows hosts at both sites to communicate as if attached to the same switch.
+A second Ethernet link between the sites would form a loop.
 
-Use a separate setup from the routed example. On **each gateway**, choose
-an unnumbered LAN port. Keep management and QUIC interfaces off the bridge.
-Avoid a second Layer 2 path between the sites, which would form a loop.
-Match the hosts' MTUs to the TAP MTU. To manage the gateway over this LAN,
-put its LAN address on the bridge.
+On both gateways, use a dedicated `lan0` without an IP address. Keep the
+management and QUIC interfaces off the bridge. If the gateway needs an
+address on the LAN, assign it to `nada-br0`. Set the hosts' MTU to 1280 bytes.
 
 ```sh
 sudo ip tuntap add dev nada-tap0 mode tap user "$(id -un)"
@@ -133,7 +117,7 @@ sudo ip link set dev lan0 mtu 1280 master nada-br0 up
 sudo ip link set dev nada-br0 up
 ```
 
-On the corporate gateway, run
+### Corporate gateway
 
 ```sh
 nada relay --listen 198.51.100.2:443 \
@@ -142,7 +126,7 @@ nada relay --listen 198.51.100.2:443 \
     --connect-ethernet nada-tap0
 ```
 
-On the branch gateway, run
+### Branch gateway
 
 ```sh
 nada client --bind 198.51.100.1:0 --relay 198.51.100.2:443 \
@@ -151,8 +135,11 @@ nada client --bind 198.51.100.1:0 --relay 198.51.100.2:443 \
     --substrate reliable --connect-ethernet nada-tap0
 ```
 
-Configure `2001:db8:18::2/64` on the branch host and `2001:db8:18::3/64` on
-the corporate host. From the branch host, run the following checks.
+### Connectivity
+
+Assign `2001:db8:18::2/64` to the branch host and `2001:db8:18::3/64` to
+the corporate host. On the branch host, check the route and ping the
+corporate host with a 1280-byte IPv6 packet.
 
 ```sh
 ip -6 route get 2001:db8:18::3
@@ -160,7 +147,7 @@ ping -6 -s 1232 -c 3 2001:db8:18::3
 ip -6 neigh show to 2001:db8:18::3
 ```
 
-Expect an on-link route and the corporate host's MAC address. The 1232-byte
-echo payload fills a 1280-byte IPv6 packet. To test QUIC DATAGRAM frames,
-select `--substrate unreliable` on both gateways. Account for the
-[frame headers and path MTU](linux-tunnels.md#ethernet-framing-and-mtu).
+The route should be on-link and the neighbor cache should list the
+corporate host's MAC address. To use QUIC DATAGRAMs, set
+`--substrate unreliable` on both gateways and account for the
+[Ethernet header and tunnel overhead](linux-tunnels.md#ethernet-framing-and-mtu).
