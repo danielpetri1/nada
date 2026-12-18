@@ -8,7 +8,7 @@ mod udp;
 use crate::{
     args::{RelayArgs, RelayTunnels},
     destination::{masque_target, tcp_target, usable_address, Destination},
-    dgrams::{DatagramDrops, DatagramRouter},
+    dgrams::{DatagramDrops, DatagramRouter, StreamWatch},
     h3_noq::{self, RequestControl},
     prios::Priority,
     tls,
@@ -236,12 +236,13 @@ async fn serve_connection(
                     return Ok(());
                 };
                 let stream_id = resolver.frame_stream.id();
+                let watch = session.router.watch_stream(stream_id);
                 let session = session.clone();
                 let connection = connection.clone();
                 let settings = settings.clone();
                 requests.spawn(async move {
                     if let Err(error) =
-                        serve_request(resolver, control, &session, connection, settings).await
+                        serve_request(resolver, control, &session, connection, settings, watch).await
                     {
                         tracing::debug!(id, stream_id = %stream_id, %error, "Tunnel ended");
                     }
@@ -302,6 +303,7 @@ async fn serve_request(
     session: &RelaySession,
     connection: noq::Connection,
     settings: watch::Receiver<Option<bool>>,
+    watch: StreamWatch,
 ) -> Result<(), Error> {
     let relay = &session.relay;
     let (request, stream) = resolver.resolve_request().await?;
@@ -325,11 +327,11 @@ async fn serve_request(
         }
     };
 
-    let transport = |established_tunnels| datagram::Transport {
+    let transport = |established_tunnels, watch: StreamWatch| datagram::Transport {
         connection: &connection,
         session,
         settings,
-        flow: session.router.register(stream_id),
+        flow: watch.route.into_flow(),
         substrate: relay.args.substrate,
         established_tunnels,
     };
@@ -338,19 +340,19 @@ async fn serve_request(
         result = async {
             match destination {
                 RequestTarget::Tcp(destination) => {
-                    tcp::forward(destination, relay.args.connect_timeout, &mut send, &mut receive, id, &relay.tcp_tunnels).await
+                    tcp::forward(destination, session, &mut send, &mut receive, watch).await
                 }
                 RequestTarget::Udp(destination) => {
-                    udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels)).await
+                    udp::forward(destination, &relay.args, &mut send, &mut receive, transport(&relay.udp_tunnels, watch)).await
                 }
                 RequestTarget::Ip => {
-                    packet::forward(tunnels.remote_access(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(tunnels.remote_access(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels, watch)).await
                 }
                 RequestTarget::Site => {
-                    packet::forward(tunnels.sites(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels)).await
+                    packet::forward(tunnels.sites(), &relay.args, &mut send, &mut receive, transport(&relay.ip_tunnels, watch)).await
                 }
                 RequestTarget::Ethernet => {
-                    packet::forward(tunnels.ethernet.iter(), &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels)).await
+                    packet::forward(tunnels.ethernet.iter(), &relay.args, &mut send, &mut receive, transport(&relay.ethernet_tunnels, watch)).await
                 }
             }
         } => result,

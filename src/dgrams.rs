@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Maximum UDP payload carried in a capsule, valid for IPv4 and IPv6.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
@@ -62,9 +62,12 @@ pub fn decode_dgram(datagram: &[u8]) -> io::Result<Option<&[u8]>> {
     Ok((context == PAYLOAD_CONTEXT_ID).then(|| &datagram[input.off()..]))
 }
 
-struct Route {
-    send: mpsc::Sender<Bytes>,
-    dropped: u64,
+enum Route {
+    Stream(Option<oneshot::Sender<()>>),
+    Datagrams {
+        send: mpsc::Sender<Bytes>,
+        dropped: u64,
+    },
 }
 
 #[derive(Default)]
@@ -89,19 +92,31 @@ impl DatagramRouter {
         }
     }
 
-    pub fn register(&self, id: StreamId) -> DatagramFlow {
-        let (send, receive) = mpsc::channel(RECEIVE_QUEUE);
+    /// Remember a datagram even if it races the request headers. Plain CONNECT
+    /// rejects it, while datagram-capable requests can discard early packets.
+    pub fn watch_stream(&self, id: StreamId) -> StreamWatch {
+        let (send, received) = oneshot::channel();
         let previous = self
             .routes
             .lock()
             .unwrap()
-            .insert(id, Route { send, dropped: 0 });
+            .insert(id, Route::Stream(Some(send)));
         debug_assert!(previous.is_none(), "request stream IDs are unique");
-        DatagramFlow {
+        StreamWatch {
+            route: RouteGuard {
+                id,
+                router: self.clone(),
+            },
+            received,
+        }
+    }
+
+    pub fn register(&self, id: StreamId) -> DatagramFlow {
+        RouteGuard {
             id,
-            receive,
             router: self.clone(),
         }
+        .into_flow()
     }
 
     pub fn route(
@@ -112,9 +127,19 @@ impl DatagramRouter {
         let mut routes = self.routes.lock().unwrap();
         for bytes in datagrams {
             let datagram = Datagram::decode(bytes)?;
-            let Some(route) = routes.get_mut(&datagram.stream_id()) else {
-                drops.no_route.fetch_add(1, Relaxed);
-                continue;
+            let (send, dropped) = match routes.get_mut(&datagram.stream_id()) {
+                Some(Route::Datagrams { send, dropped }) => (send, dropped),
+                Some(Route::Stream(signal)) => {
+                    // Plain CONNECT rejects even an empty HTTP Datagram (RFC 9297 §2).
+                    if let Some(signal) = signal.take() {
+                        let _ = signal.send(());
+                    }
+                    continue;
+                }
+                None => {
+                    drops.no_route.fetch_add(1, Relaxed);
+                    continue;
+                }
             };
             let mut datagram = datagram.into_payload();
             let payload_len = match decode_dgram(&datagram) {
@@ -128,8 +153,8 @@ impl DatagramRouter {
             };
             datagram.advance(datagram.len() - payload_len);
             // A full tunnel queue must leave other streams runnable.
-            if let Err(mpsc::error::TrySendError::Full(_)) = route.send.try_send(datagram) {
-                route.dropped += 1;
+            if let Err(mpsc::error::TrySendError::Full(_)) = send.try_send(datagram) {
+                *dropped += 1;
                 drops.queue_full.fetch_add(1, Relaxed);
             }
         }
@@ -137,10 +162,36 @@ impl DatagramRouter {
     }
 }
 
-pub struct DatagramFlow {
+pub struct StreamWatch {
+    pub route: RouteGuard,
+    pub received: oneshot::Receiver<()>,
+}
+
+pub struct RouteGuard {
     id: StreamId,
-    receive: mpsc::Receiver<Bytes>,
     router: DatagramRouter,
+}
+
+impl RouteGuard {
+    pub fn into_flow(self) -> DatagramFlow {
+        let (send, receive) = mpsc::channel(RECEIVE_QUEUE);
+        let previous = self
+            .router
+            .routes
+            .lock()
+            .unwrap()
+            .insert(self.id, Route::Datagrams { send, dropped: 0 });
+        debug_assert!(!matches!(previous, Some(Route::Datagrams { .. })));
+        DatagramFlow {
+            _route: self,
+            receive,
+        }
+    }
+}
+
+pub struct DatagramFlow {
+    _route: RouteGuard,
+    receive: mpsc::Receiver<Bytes>,
 }
 
 impl DatagramFlow {
@@ -150,14 +201,18 @@ impl DatagramFlow {
     }
 }
 
-impl Drop for DatagramFlow {
+impl Drop for RouteGuard {
     fn drop(&mut self) {
         let route = self.router.routes.lock().unwrap().remove(&self.id);
-        if let Some(route) = route.filter(|route| route.dropped > 0) {
+        if let Some(Route::Datagrams {
+            dropped: dropped @ 1..,
+            ..
+        }) = route
+        {
             tracing::debug!(
                 id = self.router.connection_id,
                 stream_id = %self.id,
-                receive_queue_drops = route.dropped,
+                receive_queue_drops = dropped,
                 "Tunnel receive queue overflowed"
             );
         }
@@ -210,11 +265,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tunnel.receive.len(), RECEIVE_QUEUE);
-        assert_eq!(router.routes.lock().unwrap()[&first].dropped, 1);
+        assert!(matches!(
+            router.routes.lock().unwrap()[&first],
+            Route::Datagrams { dropped: 1, .. }
+        ));
         assert_eq!(drops.queue_full.load(Relaxed), 1);
         assert_eq!(other.receive.try_recv().unwrap().as_ref(), b"other");
         drop(tunnel);
         assert!(!router.routes.lock().unwrap().contains_key(&first));
+    }
+
+    #[test]
+    fn datagram_route_accepts_packets_after_an_early_drop() {
+        let router = DatagramRouter::new(0);
+        let drops = DatagramDrops::default();
+        let stream = StreamId::try_from(0).unwrap();
+        let watch = router.watch_stream(stream);
+        router
+            .route([Bytes::from_static(b"\0\0early")], &drops)
+            .unwrap();
+        let mut flow = watch.route.into_flow();
+        router
+            .route([Bytes::from_static(b"\0\0ready")], &drops)
+            .unwrap();
+        assert_eq!(flow.receive.try_recv().unwrap().as_ref(), b"ready");
+        drop(flow);
+        assert!(router.routes.lock().unwrap().is_empty());
     }
 
     #[test]
