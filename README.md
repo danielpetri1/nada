@@ -9,6 +9,7 @@ Nada is a sovereign relay for resilient post-quantum connectivity.
 [![DOI 10.1145/3822163.3827938](docs/assets/doi-3822163.3827938.svg)](https://doi.org/10.1145/3822163.3827938)
 [![DOI 10.1145/3822163.3827940](docs/assets/doi-3822163.3827940.svg)](https://dl.acm.org/doi/10.1145/3822163.3827940)
 [![DOI 10.2313/NET-2026-05-1_10](docs/assets/doi-NET-2026-05-1_10.svg)](https://doi.org/10.2313/NET-2026-05-1_10)
+[![APNIC Blog — Cooperative MASQUE](docs/assets/apnic-blog.svg)](https://blog.apnic.net/2026/12/17/prioritizing-masque-flows-with-client-relay-cooperation/)
 
 Nada tunnels UDP, TCP, IP, and Ethernet over HTTP/3 using:
 
