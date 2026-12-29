@@ -316,7 +316,13 @@ async fn serve_request(
     let target = if relay.authorizes(request.headers(), connection.peer_identity().is_some()) {
         request_target(&request, tunnels)
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        Err(
+            if request.headers().contains_key(header::PROXY_AUTHORIZATION) {
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+        )
     };
     let destination = match target {
         Ok(destination) => destination,
@@ -394,6 +400,12 @@ async fn reply(
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        response.headers_mut().insert(
+            header::PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Bearer"),
+        );
     }
     if let Some(value) = proxy_status {
         response
@@ -608,7 +620,7 @@ mod tests {
             .unwrap();
         std::io::Write::write_all(
             &mut file,
-            hex::encode(digest(&SHA256, b"0000000000000000000000")).as_bytes(),
+            hex::encode(digest(&SHA256, b"External.ABC-012_~+/==")).as_bytes(),
         )
         .unwrap();
         let tokens = TokenDb::open(path.clone()).await;
@@ -645,13 +657,10 @@ mod tests {
         let mut valid = http::HeaderMap::new();
         valid.insert(
             AUTHORIZATION,
-            "Bearer 0000000000000000000000".parse().unwrap(),
+            "Bearer External.ABC-012_~+/==".parse().unwrap(),
         );
         let mut invalid = http::HeaderMap::new();
-        invalid.insert(
-            AUTHORIZATION,
-            "Bearer 1111111111111111111111".parse().unwrap(),
-        );
+        invalid.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
 
         for certificates in [false, true] {
             relay.args.client_ca = certificates.then(|| "unused-ca".into());

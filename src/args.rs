@@ -31,7 +31,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Print the eight-word code to stdout and the token's SHA-256 hash and Bearer header to stderr.
+    /// Generate a random bearer token and print it once to stdout.
     Token {
         /// Append the token's SHA-256 hash to the relay's token file. An empty path skips saving.
         #[arg(long, env = "RELAY_TOKENS", value_name = "FILE", default_value = DEFAULT_TOKENS_FILE, value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
@@ -159,8 +159,8 @@ pub struct ClientArgs {
     /// Use these PEM trust anchors instead of the system trust store.
     #[arg(long)]
     pub relay_ca: Option<PathBuf>,
-    /// Eight-word access code from 'nada token'. Quote the entire phrase.
-    #[arg(long, env = "NADA_TOKEN", hide_env_values = true, value_name = "WORDS", value_parser = AccessCodeParser)]
+    /// Optional bearer token, with or without the Bearer prefix.
+    #[arg(long, env = "NADA_TOKEN", hide_env_values = true, value_name = "TOKEN", allow_hyphen_values = true, value_parser = TokenParser)]
     pub token: Option<http::HeaderValue>,
     /// PEM certificate chain for mutual TLS.
     #[arg(long, requires = "client_key")]
@@ -313,9 +313,9 @@ impl FromStr for Interface {
 
 // Clap's default validation errors include the offending value, even for env vars.
 #[derive(Clone)]
-struct AccessCodeParser;
+struct TokenParser;
 
-impl TypedValueParser for AccessCodeParser {
+impl TypedValueParser for TokenParser {
     type Value = http::HeaderValue;
 
     fn parse_ref(
@@ -327,7 +327,7 @@ impl TypedValueParser for AccessCodeParser {
         crate::token::authorization(value.to_str().unwrap_or_default()).map_err(|reason| {
             clap::Error::raw(
                 clap::error::ErrorKind::ValueValidation,
-                format!("invalid access code: {reason}\n"),
+                format!("invalid token: {reason}\n"),
             )
         })
     }

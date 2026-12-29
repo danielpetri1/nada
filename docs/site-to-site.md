@@ -17,7 +17,7 @@ to traffic carried by either tunnel.
 Both examples use mutual TLS. The branch verifies the certificate for
 `relay.example` against `relay-ca.pem`. The relay accepts any valid client
 certificate signed by the CA in `branch-ca.pem`. Use a dedicated CA for
-the branch and disable [access codes](access-codes.md) with `--tokens ""`.
+the branch and disable [bearer tokens](authentication.md) with `--tokens ""`.
 
 ## Routed LANs with CONNECT-IP
 

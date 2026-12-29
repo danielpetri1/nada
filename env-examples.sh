@@ -21,12 +21,12 @@ export RELAY_CONNECT_TCP="53,80,443"
 # Optional Linux CONNECT-IP remote access. Separate interfaces with commas.
 # export RELAY_CONNECT_IP="nada-ip0=192.0.2.18+2001:db8:18::2"
 
-# Optional client certificates as an alternative to access codes
+# Optional client certificates as an alternative to bearer tokens
 # Set RELAY_TOKENS="" to require only mutual TLS.
 # export RELAY_CLIENT_CA="certs/branch-ca.pem"
 # export RELAY_CONNECT_IP="nada-site0=203.0.113.100/24+192.0.2.200/24"
 
-# Issue an access code before starting the relay:
+# Issue a bearer token before starting the relay:
 # nada token
 # An explicitly empty RELAY_TOKENS disables token authentication.
 

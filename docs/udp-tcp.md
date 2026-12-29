@@ -17,7 +17,7 @@ restrictions do not apply to traffic inside IP or Ethernet tunnels.
 
 ## Client
 
-Export the [access code](access-codes.md) as `NADA_TOKEN` on the client.
+Export the [bearer token](authentication.md) as `NADA_TOKEN` on the client.
 The following examples assume that the relay is reachable at `relay.example`
 and that the client trusts its certificate.
 

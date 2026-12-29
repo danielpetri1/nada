@@ -4,7 +4,7 @@ Nada uses TUN and TAP interfaces to tunnel IP packets and Ethernet frames,
 respectively. The following examples connect a single client to a relay.
 To connect two LANs, see [site-to-site VPNs](site-to-site.md).
 
-Generate an [access code](access-codes.md) on the relay and export it as
+Generate a [bearer token](authentication.md) on the relay and export it as
 `NADA_TOKEN` on the client. Both examples assume a certificate for
 `relay.example` issued by the CA in `certs/relay-ca.pem`.
 

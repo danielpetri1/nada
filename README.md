@@ -67,7 +67,7 @@ In `env.sh`, set `RELAY_CERT` and `RELAY_KEY` to the paths of your certificate
 chain and private key. The relay listens on `[::1]:443` by default.
 Set `RELAY_ADDRESS` to listen on a different address.
 
-Configure [authentication](docs/access-codes.md) before starting the relay.
+Configure [authentication](docs/authentication.md) before starting the relay.
 
 ```bash
 source ./env.sh

@@ -500,19 +500,21 @@ async fn forward_packets(
 mod tests {
     use super::*;
     use crate::args::{Cli, Command};
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches};
 
     fn parse(extra: &[&str]) -> std::result::Result<ClientArgs, clap::Error> {
         parse_relay("relay.example", extra)
     }
 
     fn parse_relay(relay: &str, extra: &[&str]) -> std::result::Result<ClientArgs, clap::Error> {
-        let command = Cli::try_parse_from(
-            ["nada", "client", "--relay", relay]
-                .into_iter()
-                .chain(extra.iter().copied()),
-        )?
-        .command;
+        let matches = Cli::command()
+            .mut_subcommand("client", |cmd| cmd.mut_arg("token", |arg| arg.env(None)))
+            .try_get_matches_from(
+                ["nada", "client", "--relay", relay]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )?;
+        let command = Cli::from_arg_matches(&matches)?.command;
         let Command::Client(args) = command else {
             unreachable!()
         };
@@ -587,21 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn access_codes_cover_every_tunnel_and_stay_out_of_errors() {
-        let phrase = "abandon ability able about above absent absorb zoo";
+    fn optional_tokens_cover_every_tunnel_and_stay_out_of_errors() {
+        let token = "opaque.secret-42_~+/==";
         for (flag, target) in [
             ("--connect-tcp", "127.0.0.1:443"),
             ("--connect-udp", "127.0.0.1:443"),
             ("--connect-ip", "tun0=192.0.2.2"),
             ("--connect-ethernet", "tap0"),
         ] {
-            let args = parse(&[flag, target, "--token", phrase]).unwrap();
+            let plain = parse(&[flag, target]).unwrap().request().unwrap();
+            assert!(!plain.headers().contains_key(http::header::AUTHORIZATION));
+            let args = parse(&[flag, target, "--token", token]).unwrap();
             let request = args.request().unwrap();
             let header = &request.headers()[http::header::AUTHORIZATION];
-            assert_eq!(header, "Bearer 00000401003008014037ff");
+            assert_eq!(header, "Bearer opaque.secret-42_~+/==");
             assert!(header.is_sensitive());
         }
-        let invalid = "abandon ability able about above absent absorb typo123";
+        let invalid = "invalid secret";
         let err = parse(&["--connect-ethernet", "tap0", "--token", invalid]).unwrap_err();
         assert!(!err.to_string().contains(invalid));
     }

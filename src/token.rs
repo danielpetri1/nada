@@ -1,13 +1,12 @@
-//! Nada codes use eight independent indices from the BIP-39 English list
-//! (https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt).
-//! They are not wallet mnemonics. The bearer is the 88 bits in lowercase hex.
 use crate::Error;
 use aws_lc_rs::{
     digest::{digest, SHA256},
     rand::fill,
 };
-use bip39::Language;
-use http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
+use http::{
+    header::{AUTHORIZATION, PROXY_AUTHORIZATION},
+    HeaderMap, HeaderValue,
+};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
@@ -19,22 +18,14 @@ use tokio::sync::watch;
 
 type Verifiers = HashSet<[u8; 32]>;
 
-fn generate() -> Result<(String, String), Error> {
-    let word_list = Language::English.word_list();
-    let mut random = [0; 11];
-    fill(&mut random).map_err(|_| "could not generate a random access code")?;
-    let mut bits = [0; 16];
-    bits[5..].copy_from_slice(&random);
-    let bits = u128::from_be_bytes(bits);
-    let words = (0..8)
-        .rev()
-        .map(|i| word_list[((bits >> (11 * i)) & 2047) as usize])
-        .collect::<Vec<_>>();
-    Ok((words.join(" "), hex::encode(random)))
+fn generate() -> Result<String, Error> {
+    let mut random = [0; 32];
+    fill(&mut random).map_err(|_| "could not generate a token")?;
+    Ok(hex::encode(random))
 }
 
 pub fn issue(path: &Path) -> Result<(), Error> {
-    let (phrase, token) = generate()?;
+    let token = generate()?;
     let verifier = hex::encode(digest(&SHA256, token.as_bytes()));
     if !path.as_os_str().is_empty() {
         if let Some(dir) = path.parent() {
@@ -55,30 +46,34 @@ pub fn issue(path: &Path) -> Result<(), Error> {
         };
         file.write_all(format!("{separator}{verifier}\n").as_bytes())?;
     }
-    eprintln!("{verifier}");
-    eprintln!("Authorization: Bearer {token}");
-    println!("{phrase}");
+    println!("{token}");
     Ok(())
 }
 
-pub fn authorization(phrase: &str) -> Result<HeaderValue, &'static str> {
-    let word_list = Language::English.word_list();
-    let mut words = phrase.split_whitespace();
-    let mut bits = 0u128;
-    for _ in 0..8 {
-        let word = words
-            .next()
-            .ok_or("expected eight words")?
-            .to_ascii_lowercase();
-        let index = word_list
-            .binary_search(&word.as_str())
-            .map_err(|_| "unknown access code word")?;
-        bits = (bits << 11) | index as u128;
+// RFC 6750 section 2.1. Padding is only valid at the end.
+fn valid_token(token: &str) -> bool {
+    let body = token.trim_end_matches('=');
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+}
+
+fn bearer(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("Bearer")
+        .then(|| token.trim_start_matches(' '))
+}
+
+pub fn authorization(input: &str) -> Result<HeaderValue, &'static str> {
+    let input = input.trim_start_matches([' ', '\t']);
+    let token = bearer(input).unwrap_or(input).trim_end_matches([' ', '\t']);
+    if !valid_token(token) {
+        return Err("expected a bearer token");
     }
-    if words.next().is_some() {
-        return Err("expected eight words");
-    }
-    let mut value = HeaderValue::from_str(&format!("Bearer {bits:022x}")).unwrap();
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "invalid header")?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -136,17 +131,16 @@ impl TokenDb {
     }
 
     pub fn authorizes(&self, headers: &HeaderMap) -> bool {
-        let mut values = headers.get_all(AUTHORIZATION).iter();
-        let Some((scheme, token)) = values
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-        else {
+        // Accept either convention, but reject ambiguous or repeated credentials.
+        let mut values = headers
+            .get_all(AUTHORIZATION)
+            .iter()
+            .chain(headers.get_all(PROXY_AUTHORIZATION).iter());
+        let Some(token) = values.next().and_then(|v| v.to_str().ok()).and_then(bearer) else {
             return false;
         };
         values.next().is_none()
-            && scheme.eq_ignore_ascii_case("Bearer")
-            && token.len() == 22
+            && valid_token(token)
             && self
                 .0
                 .borrow()
@@ -159,19 +153,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_eight_word_indices_as_a_fixed_width_bearer_token() {
-        let word_list = Language::English.word_list();
-        assert_eq!(word_list.len(), 2048);
-        assert!(word_list.windows(2).all(|pair| pair[0] < pair[1]));
-        let value =
-            authorization(" Abandon  ability able\nabout ABOVE absent absorb zoo ").unwrap();
-        assert_eq!(value, "Bearer 00000401003008014037ff");
-        assert!(value.is_sensitive());
+    fn accepts_raw_or_prefixed_tokens_and_rejects_malformed_input() {
+        let generated = generate().unwrap();
+        assert_eq!(generated.len(), 64);
+        assert!(authorization(&generated).is_ok());
+        for input in ["Ab.0-_~+/==", "bEaReR  Ab.0-_~+/=="] {
+            let value = authorization(input).unwrap();
+            assert_eq!(value, "Bearer Ab.0-_~+/==");
+            assert!(value.is_sensitive());
+        }
         for invalid in [
             "",
-            "abandon",
-            "zoo zoo zoo zoo zoo zoo zoo zoo zoo",
-            "zoo zoo zoo zoo zoo zoo zoo ???",
+            " ",
+            "Bearer ",
+            "==",
+            "a=b",
+            "a b",
+            "a\r\nX: b",
+            "ü",
+            "Basic abc",
         ] {
             assert!(authorization(invalid).is_err());
         }
@@ -179,24 +179,32 @@ mod tests {
 
     #[test]
     fn only_a_single_registered_bearer_can_open_a_tunnel() {
-        let (code, token) = generate().unwrap();
-        let hash = hex::encode(digest(&SHA256, token.as_bytes()));
-        let (tx, rx) = watch::channel(parse(&format!("# user\n\n{hash}\n")).unwrap());
-        let db = TokenDb(rx);
-        let mut headers = HeaderMap::new();
-        assert!(!db.authorizes(&headers));
-        headers.insert(
-            AUTHORIZATION,
-            authorization(&generate().unwrap().0).unwrap(),
-        );
-        assert!(!db.authorizes(&headers));
-        headers.insert(AUTHORIZATION, authorization(&code).unwrap());
-        assert!(db.authorizes(&headers));
-        headers.append(AUTHORIZATION, authorization(&code).unwrap());
-        assert!(!db.authorizes(&headers));
-        headers.insert(AUTHORIZATION, authorization(&code).unwrap());
-        tx.send_replace(parse("").unwrap());
-        assert!(!db.authorizes(&headers));
-        assert!(parse(&format!("{hash}\n{code}")).is_err());
+        for token in [
+            "Ext.ABC-012_~+/==",
+            "00000401003008014037ff",
+            &generate().unwrap(),
+        ] {
+            let hash = hex::encode(digest(&SHA256, token.as_bytes()));
+            let (tx, rx) = watch::channel(parse(&format!("# user\n\n{hash}\n")).unwrap());
+            let db = TokenDb(rx);
+            let mut headers = HeaderMap::new();
+            assert!(!db.authorizes(&headers));
+            headers.insert(AUTHORIZATION, authorization("wrong").unwrap());
+            assert!(!db.authorizes(&headers));
+            headers.insert(AUTHORIZATION, token.parse().unwrap());
+            assert!(!db.authorizes(&headers));
+            headers.insert(AUTHORIZATION, authorization(token).unwrap());
+            assert!(db.authorizes(&headers));
+            headers.append(AUTHORIZATION, authorization(token).unwrap());
+            assert!(!db.authorizes(&headers));
+            headers.insert(PROXY_AUTHORIZATION, authorization(token).unwrap());
+            headers.insert(AUTHORIZATION, authorization(token).unwrap());
+            assert!(!db.authorizes(&headers));
+            headers.remove(AUTHORIZATION);
+            assert!(db.authorizes(&headers));
+            tx.send_replace(parse("").unwrap());
+            assert!(!db.authorizes(&headers));
+            assert!(parse(&format!("{hash}\ninvalid")).is_err());
+        }
     }
 }
